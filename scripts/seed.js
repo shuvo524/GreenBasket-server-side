@@ -49,7 +49,7 @@ const STORES = [
 // [name, category, storeIndex, unit, price, discountedPrice, stock, imageId, featured]
 const PRODUCTS = [
   ["Fresh Tomato", "Vegetables", 0, "1 kg", 80, 65, 120, "photo-1592924357228-91a4daadcfea", true],
-  ["Green Chilli", "Vegetables", 0, "250 g", 60, 0, 80, "photo-1588252303783-cb6a9a1a0d1d", false],
+  ["Green Chilli", "Vegetables", 0, "250 g", 60, 0, 80, "photo-1596040033229-a9821ebd058d", false],
   ["Cauliflower", "Vegetables", 2, "1 pc", 70, 55, 45, "photo-1510627498534-cf7e9002facc", false],
   ["Spinach Bunch", "Vegetables", 2, "1 bunch", 40, 0, 60, "photo-1576045057995-568f588f82fb", false],
   ["Potato (Deshi)", "Vegetables", 1, "2 kg", 110, 95, 200, "photo-1518977676601-b53f82aba655", true],
