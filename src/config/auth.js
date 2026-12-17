@@ -1,5 +1,3 @@
-const { betterAuth } = require("better-auth");
-const { mongodbAdapter } = require("better-auth/adapters/mongodb");
 const env = require("./env");
 const { db } = require("./db");
 
@@ -13,7 +11,16 @@ const socialProviders =
       }
     : {};
 
-const auth = betterAuth({
+let authPromise = null;
+
+// better-auth ships ESM only; load it with dynamic import so the
+// CommonJS server also runs on Vercel (require() throws ERR_REQUIRE_ESM).
+const getAuth = () => {
+  if (!authPromise) {
+    authPromise = (async () => {
+      const { betterAuth } = await import("better-auth");
+      const { mongodbAdapter } = await import("better-auth/adapters/mongodb");
+      return betterAuth({
   database: mongodbAdapter(db),
   secret: env.authSecret,
   baseURL: env.authUrl,
@@ -40,6 +47,10 @@ const auth = betterAuth({
       },
     },
   },
-});
+      });
+    })();
+  }
+  return authPromise;
+};
 
-module.exports = auth;
+module.exports = { getAuth };

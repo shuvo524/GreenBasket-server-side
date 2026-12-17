@@ -1,10 +1,11 @@
-const { fromNodeHeaders } = require("better-auth/node");
-const auth = require("../config/auth");
+const { getAuth } = require("../config/auth");
 const { ApiError, asyncHandler } = require("../utils/helpers");
 
 const requireAuth = asyncHandler(async (req, _res, next) => {
   let session = null;
   try {
+    const { fromNodeHeaders } = await import("better-auth/node");
+    const auth = await getAuth();
     session = await auth.api.getSession({ headers: fromNodeHeaders(req.headers) });
   } catch {
     throw new ApiError(503, "Authentication service unavailable");

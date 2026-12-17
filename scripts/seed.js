@@ -6,7 +6,7 @@
  */
 require("dotenv").config();
 const { getDb, client } = require("../src/config/db");
-const auth = require("../src/config/auth");
+const { getAuth } = require("../src/config/auth");
 const { slugify } = require("../src/utils/helpers");
 
 const img = (id) => `https://images.unsplash.com/${id}?w=800&q=80&auto=format&fit=crop`;
@@ -85,6 +85,7 @@ async function ensureDemoUser(db, { name, email, password, role, storeId }) {
       console.warn(`Skipping ${email}: seed password env is not set`);
       return null;
     }
+    const auth = await getAuth();
     await auth.api.signUpEmail({
       body: { name, email, password, role: role === "manager" ? "manager" : "customer" },
     });

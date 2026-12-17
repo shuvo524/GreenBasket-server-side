@@ -1,8 +1,7 @@
 const express = require("express");
 const cors = require("cors");
-const { toNodeHandler } = require("better-auth/node");
 const env = require("./config/env");
-const auth = require("./config/auth");
+const { getAuth } = require("./config/auth");
 const { isConfigured } = require("./config/db");
 const { notFound, errorHandler } = require("./middleware/error");
 
@@ -38,7 +37,21 @@ app.get("/api/health", (_req, res) =>
 app.use("/api/payments", require("./routes/payments"));
 
 // Better Auth handler (client rewrites /api/auth/* to this server).
-app.all("/api/auth/*", toNodeHandler(auth));
+let authHandlerPromise = null;
+app.all("/api/auth/*", async (req, res, next) => {
+  try {
+    if (!authHandlerPromise) {
+      authHandlerPromise = (async () => {
+        const { toNodeHandler } = await import("better-auth/node");
+        return toNodeHandler(await getAuth());
+      })();
+    }
+    const handler = await authHandlerPromise;
+    return handler(req, res);
+  } catch (err) {
+    return next(err);
+  }
+});
 
 app.use(express.json({ limit: "12mb" }));
 
