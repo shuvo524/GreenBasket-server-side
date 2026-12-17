@@ -1,0 +1,110 @@
+const { ObjectId } = require("mongodb");
+
+class ApiError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+}
+
+const asyncHandler = (fn) => (req, res, next) =>
+  Promise.resolve(fn(req, res, next)).catch(next);
+
+const ok = (res, data, status = 200, extra = {}) =>
+  res.status(status).json({ success: true, data, ...extra });
+
+function toObjectId(id) {
+  return ObjectId.isValid(id) ? new ObjectId(id) : null;
+}
+
+/** Effective selling price of a product. */
+function effectivePrice(product) {
+  const price = Number(product.price) || 0;
+  const discounted = Number(product.discountedPrice) || 0;
+  return discounted > 0 && discounted < price ? discounted : price;
+}
+
+const DELIVERY_CHARGE = 60;
+const FREE_DELIVERY_MIN = 1000;
+
+function deliveryCharge(subtotal) {
+  return subtotal >= FREE_DELIVERY_MIN || subtotal <= 0 ? 0 : DELIVERY_CHARGE;
+}
+
+/**
+ * Coupon discount for a subtotal. Returns {discount} or throws ApiError
+ * when the coupon is missing/expired/exhausted/below its minimum.
+ */
+function couponDiscount(coupon, subtotal, now = new Date()) {
+  if (!coupon || coupon.isActive === false) throw new ApiError(400, "Invalid coupon code");
+  if (coupon.expiresAt && new Date(coupon.expiresAt) < now)
+    throw new ApiError(400, "This coupon has expired");
+  if (coupon.usageLimit && (coupon.usedCount || 0) >= coupon.usageLimit)
+    throw new ApiError(400, "This coupon has reached its usage limit");
+  if (coupon.minOrder && subtotal < coupon.minOrder)
+    throw new ApiError(400, `Minimum order of ${coupon.minOrder} BDT is required for this coupon`);
+  let discount =
+    coupon.discountType === "percent"
+      ? Math.round((subtotal * Number(coupon.discountValue || 0)) / 100)
+      : Number(coupon.discountValue || 0);
+  if (coupon.maxDiscount) discount = Math.min(discount, Number(coupon.maxDiscount));
+  return Math.max(0, Math.min(discount, subtotal));
+}
+
+/** Full price breakdown for cart items [{price, qty}] + optional coupon. */
+function priceBreakdown(items, coupon = null) {
+  const subtotal = items.reduce((sum, i) => sum + i.price * i.qty, 0);
+  const discount = coupon ? couponDiscount(coupon, subtotal) : 0;
+  const charge = deliveryCharge(subtotal - discount);
+  return {
+    subtotal,
+    discount,
+    deliveryCharge: charge,
+    total: Math.max(0, subtotal - discount + charge),
+  };
+}
+
+function orderNumber(random = Math.random) {
+  return `GB-${String(Math.floor(100000 + random() * 900000))}`;
+}
+
+function slugify(text) {
+  return String(text || "")
+    .toLowerCase()
+    .trim()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+}
+
+function pagination(req, defaultLimit = 12, maxLimit = 60) {
+  const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+  const limit = Math.min(maxLimit, Math.max(1, parseInt(req.query.limit, 10) || defaultLimit));
+  return { page, limit, skip: (page - 1) * limit };
+}
+
+const ORDER_STATUSES = [
+  "Pending",
+  "Confirmed",
+  "Processing",
+  "Ready for Delivery",
+  "Out for Delivery",
+  "Delivered",
+  "Cancelled",
+];
+
+module.exports = {
+  ApiError,
+  asyncHandler,
+  ok,
+  toObjectId,
+  effectivePrice,
+  deliveryCharge,
+  couponDiscount,
+  priceBreakdown,
+  orderNumber,
+  slugify,
+  pagination,
+  ORDER_STATUSES,
+  DELIVERY_CHARGE,
+  FREE_DELIVERY_MIN,
+};
