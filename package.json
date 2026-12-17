@@ -1,1 +1,26 @@
-{"dependencies":{"better-auth":"^1.3.0","cors":"^2.8.5","dotenv":"^16.4.5","express":"^4.21.2","mongodb":"^6.12.0","stripe":"^17.5.0"},"description":"GreenBasket – Smart Grocery Marketplace & Delivery System (server API)","devDependencies":{"nodemon":"^3.1.7"},"engines":{"node":">=18"},"main":"index.js","name":"greenbasket-server-side","scripts":{"dev":"nodemon index.js","seed":"node scripts/seed.js","start":"node index.js","test":"node --test tests/"},"version":"1.0.0"}
+{
+  "dependencies": {
+    "better-auth": "^1.3.0",
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.5",
+    "express": "^4.21.2",
+    "mongodb": "^6.12.0",
+    "stripe": "^17.5.0"
+  },
+  "description": "GreenBasket \u2013 Smart Grocery Marketplace & Delivery System (server API)",
+  "devDependencies": {
+    "nodemon": "^3.1.7"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "main": "index.js",
+  "name": "greenbasket-server-side",
+  "scripts": {
+    "dev": "nodemon index.js",
+    "seed": "node scripts/seed.js",
+    "start": "node index.js",
+    "test": "node --test tests/pricing.test.js"
+  },
+  "version": "1.0.0"
+}
