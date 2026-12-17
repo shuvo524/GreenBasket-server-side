@@ -6,10 +6,10 @@ const errorHandler = (err, _req, res, _next) => {
   if (err?.code === 11000)
     return res.status(409).json({ success: false, message: "Duplicate value already exists" });
   const status = err.status || 500;
-  if (status >= 500) console.error(err);
+  if (!err.status) console.error(err);
   res.status(status).json({
     success: false,
-    message: status >= 500 ? "Something went wrong on the server" : err.message,
+    message: err.status ? err.message : "Something went wrong on the server",
   });
 };
 
