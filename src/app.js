@@ -63,6 +63,7 @@ app.use("/api/manager", require("./routes/manager"));
 app.use("/api/admin", require("./routes/admin"));
 app.use("/api/upload", require("./routes/upload"));
 app.use("/api/ai", require("./routes/ai"));
+app.use("/api/setup", require("./routes/setup"));
 
 app.use(notFound);
 app.use(errorHandler);
