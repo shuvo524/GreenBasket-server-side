@@ -9,8 +9,8 @@ keep a wishlist, review delivered products and ask an AI grocery assistant.
 Store Managers manage their own store, products, inventory and orders.
 Admins monitor the whole platform: managers, stores, transactions and coupons.
 
-- **Live API:** _to be added after deployment_
-- **Live Site:** _to be added after deployment_
+- **Live API:** https://greenbasket-server-ivory.vercel.app
+- **Live Site:** https://greenbasket-bd.vercel.app
 - **Client repository:** https://github.com/shuvo524/GreenBasket-client-side
 
 ## Key features
