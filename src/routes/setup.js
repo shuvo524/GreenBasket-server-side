@@ -77,6 +77,13 @@ router.post("/fix-catalogue", async (req, res, next) => {
     }
 
     const reviews = db.collection("reviews");
+    // Drop orphan reviews (product deleted) so they cannot block seeding.
+    const liveProductIds = (await products.find({}, { projection: { _id: 1 } }).toArray()).map((p) =>
+      String(p._id)
+    );
+    counts.orphanReviewsDeleted = (
+      await reviews.deleteMany({ productId: { $nin: liveProductIds } })
+    ).deletedCount;
     counts.seedReviewsInserted = 0;
     if ((await reviews.countDocuments()) === 0) {
       const customer = await users.findOne({ email: "customer@greenbasket.com" });
