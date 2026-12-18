@@ -12,12 +12,34 @@ const {
 } = require("../utils/helpers");
 const { deactivatedStoreIds } = require("../services/visibility");
 
+// Public catalogue is read-heavy and changes rarely: CDN cache + short
+// in-memory cache on warm instances so mobile clients don't wait on Mongo.
+const memCache = new Map();
+function publicCache(ttlMs = 30000) {
+  return (req, res, next) => {
+    res.set("Cache-Control", "public, s-maxage=60, stale-while-revalidate=300");
+    const key = req.originalUrl;
+    const hit = memCache.get(key);
+    if (hit && Date.now() - hit.at < ttlMs) return res.status(200).json(hit.body);
+    const origJson = res.json.bind(res);
+    res.json = (body) => {
+      if (res.statusCode === 200) {
+        if (memCache.size > 200) memCache.clear();
+        memCache.set(key, { at: Date.now(), body });
+      }
+      return origJson(body);
+    };
+    next();
+  };
+}
+
 // GET /api/products?search&category&store&minPrice&maxPrice&sort&page&limit&featured&offers
 // Price filter/sort use the EFFECTIVE price (discountedPrice when valid).
 // Search ranks name matches first, then store, category, description.
 // Products of deactivated managers are hidden.
 router.get(
   "/products",
+  publicCache(),
   asyncHandler(async (req, res) => {
     const products = await col("products");
     const { search, category, store, minPrice, maxPrice, sort, featured, offers } = req.query;
@@ -110,6 +132,7 @@ router.get(
 
 router.get(
   "/products/:id",
+  publicCache(),
   asyncHandler(async (req, res) => {
     const _id = toObjectId(req.params.id);
     if (!_id) throw new ApiError(400, "Invalid product id");
@@ -130,6 +153,7 @@ router.get(
 
 router.get(
   "/categories",
+  publicCache(60000),
   asyncHandler(async (_req, res) => {
     const categories = await (await col("categories")).find({}).sort({ name: 1 }).toArray();
     ok(res, categories);
@@ -138,6 +162,7 @@ router.get(
 
 router.get(
   "/stores",
+  publicCache(60000),
   asyncHandler(async (_req, res) => {
     const hiddenStores = await deactivatedStoreIds();
     const filter = hiddenStores.length
@@ -150,6 +175,7 @@ router.get(
 
 router.get(
   "/stores/:id",
+  publicCache(),
   asyncHandler(async (req, res) => {
     const _id = toObjectId(req.params.id);
     if (!_id) throw new ApiError(400, "Invalid store id");

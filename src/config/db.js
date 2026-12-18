@@ -5,7 +5,7 @@ const { ApiError } = require("../utils/helpers");
 // Lazily connected so the server boots (and /api/health answers) even when
 // MongoDB credentials are missing or the cluster is unreachable.
 const uri = env.mongoUri || "mongodb://127.0.0.1:27017/greenbasket";
-const client = new MongoClient(uri, { serverSelectionTimeoutMS: 4000 });
+const client = new MongoClient(uri, { serverSelectionTimeoutMS: 4000, maxPoolSize: 10, minPoolSize: 1, maxIdleTimeMS: 60000, connectTimeoutMS: 4000, socketTimeoutMS: 20000, compressors: ["zlib"] });
 const db = client.db(env.dbName);
 
 let connectPromise = null;

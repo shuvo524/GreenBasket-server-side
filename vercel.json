@@ -1,1 +1,20 @@
-{"rewrites":[{"destination":"/api/index.js","source":"/(.*)"}],"version":2}
+{
+  "version": 2,
+  "regions": [
+    "bom1"
+  ],
+  "functions": {
+    "api/index.js": {
+      "regions": [
+        "bom1"
+      ],
+      "maxDuration": 30
+    }
+  },
+  "rewrites": [
+    {
+      "source": "/(.*)",
+      "destination": "/api/index.js"
+    }
+  ]
+}
