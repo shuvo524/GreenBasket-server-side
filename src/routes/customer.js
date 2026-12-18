@@ -7,6 +7,8 @@ const {
   ok,
   toObjectId,
   couponDiscount,
+  parseInteger,
+  isValidPhone,
 } = require("../utils/helpers");
 const { enrichedCart, getCartDoc, saveCart } = require("../services/cart");
 
@@ -133,10 +135,10 @@ router.post(
   asyncHandler(async (req, res) => {
     const { productId, rating, comment = "" } = req.body || {};
     const _id = toObjectId(productId);
-    const stars = Number(rating);
+    const stars = parseInteger(rating);
     if (!_id) throw new ApiError(400, "Invalid product id");
-    if (!Number.isFinite(stars) || stars < 1 || stars > 5)
-      throw new ApiError(400, "Rating must be between 1 and 5");
+    if (stars === null || stars < 1 || stars > 5)
+      throw new ApiError(400, "Rating must be a whole number between 1 and 5");
     const product = await (await col("products")).findOne({ _id });
     if (!product) throw new ApiError(404, "Product not found");
     const purchased = await (await col("orders")).findOne({
@@ -156,7 +158,7 @@ router.post(
           userName: req.user.name,
           userImage: req.user.image,
           rating: stars,
-          comment: String(comment).slice(0, 1000),
+          comment: String(comment).trim().slice(0, 1000),
           updatedAt: new Date(),
         },
         $setOnInsert: { createdAt: new Date() },
@@ -210,6 +212,10 @@ router.patch(
     if (image !== undefined) update.image = String(image).trim();
     if (phone !== undefined) update.phone = String(phone).trim();
     if (address !== undefined) update.address = String(address).trim();
+    if (update.name !== undefined && !update.name)
+      throw new ApiError(400, "Name cannot be empty");
+    if (update.phone && !isValidPhone(update.phone))
+      throw new ApiError(400, "Please enter a valid phone number (6-15 digits)");
     if (!Object.keys(update).length) throw new ApiError(400, "Nothing to update");
     update.updatedAt = new Date();
     const _id = toObjectId(req.user.id);

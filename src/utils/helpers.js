@@ -92,6 +92,80 @@ const ORDER_STATUSES = [
   "Cancelled",
 ];
 
+/** Forward-only delivery flow (Cancelled is handled separately). */
+const ORDER_FLOW = ORDER_STATUSES.slice(0, -1);
+
+/**
+ * Validate an order status change. Returns an error message string,
+ * or null when the transition is allowed. Forward moves may skip steps
+ * (e.g. Pending -> Processing); backwards moves never may.
+ */
+function orderTransitionError(from, to) {
+  if (!ORDER_STATUSES.includes(to)) return "Invalid order status";
+  if (from === to) return `Order is already ${to}`;
+  if (from === "Delivered") return "A delivered order cannot be changed";
+  if (from === "Cancelled") return "A cancelled order cannot be changed";
+  if (to === "Cancelled") return null; // any non-delivered order may cancel
+  if (ORDER_FLOW.indexOf(to) < ORDER_FLOW.indexOf(from))
+    return `Order cannot move backwards from ${from} to ${to}`;
+  return null;
+}
+
+/** Aggregation expression for a product's effective (selling) price. */
+const EFFECTIVE_PRICE_EXPR = {
+  $cond: [
+    { $and: [{ $gt: ["$discountedPrice", 0] }, { $lt: ["$discountedPrice", "$price"] }] },
+    "$discountedPrice",
+    "$price",
+  ],
+};
+
+/**
+ * Parse a value that must be an integer (qty, stock, rating, ...).
+ * Accepts integer numbers and integer strings; returns null otherwise
+ * (floats, booleans, blank strings, non-numeric values).
+ */
+function parseInteger(value) {
+  if (typeof value === "boolean" || value === null || value === undefined) return null;
+  if (typeof value === "string" && value.trim() === "") return null;
+  const num = Number(value);
+  return Number.isInteger(num) ? num : null;
+}
+
+/** Basic phone check: digits with optional leading +, spaces/dashes allowed, 6-15 digits. */
+function isValidPhone(phone) {
+  const cleaned = String(phone || "").trim().replace(/[\s-]/g, "");
+  return /^\+?\d{6,15}$/.test(cleaned);
+}
+
+function isValidEmail(email) {
+  return /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(String(email || "").trim());
+}
+
+const escapeRegex = (text) => String(text).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/**
+ * Fill a salesByDay aggregation result ([{_id: "YYYY-MM-DD", sales, orders}])
+ * into the last `days` calendar days (UTC, matching $dateToString default),
+ * oldest first, with zeros for days that had no orders.
+ */
+function fillSalesByDay(rows, days = 14, now = new Date()) {
+  const byDay = new Map((rows || []).map((r) => [r._id, r]));
+  const out = [];
+  for (let i = days - 1; i >= 0; i--) {
+    const date = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - i));
+    const key = date.toISOString().slice(0, 10);
+    const row = byDay.get(key);
+    out.push({ _id: key, sales: row?.sales || 0, orders: row?.orders || 0 });
+  }
+  return out;
+}
+
+/** Start (UTC midnight) of the salesByDay window, for $match filtering. */
+function salesWindowStart(days = 14, now = new Date()) {
+  return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - (days - 1)));
+}
+
 module.exports = {
   ApiError,
   asyncHandler,
@@ -105,6 +179,15 @@ module.exports = {
   slugify,
   pagination,
   ORDER_STATUSES,
+  ORDER_FLOW,
+  orderTransitionError,
+  EFFECTIVE_PRICE_EXPR,
+  parseInteger,
+  isValidPhone,
+  isValidEmail,
+  escapeRegex,
+  fillSalesByDay,
+  salesWindowStart,
   DELIVERY_CHARGE,
   FREE_DELIVERY_MIN,
 };

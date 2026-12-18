@@ -1,12 +1,37 @@
 const router = require("express").Router();
 const { col } = require("../config/db");
 const env = require("../config/env");
-const { asyncHandler, ok, effectivePrice } = require("../utils/helpers");
+const { ApiError, asyncHandler, ok, effectivePrice } = require("../utils/helpers");
+const { deactivatedStoreIds } = require("../services/visibility");
+
+// Simple in-memory rate limit: 20 chat requests per minute per IP.
+const RATE_LIMIT = 20;
+const RATE_WINDOW_MS = 60 * 1000;
+const hitsByIp = new Map();
+
+function rateLimited(ip) {
+  const now = Date.now();
+  const hits = (hitsByIp.get(ip) || []).filter((t) => now - t < RATE_WINDOW_MS);
+  if (hits.length >= RATE_LIMIT) {
+    hitsByIp.set(ip, hits);
+    return true;
+  }
+  hits.push(now);
+  hitsByIp.set(ip, hits);
+  if (hitsByIp.size > 5000) {
+    for (const [key, times] of hitsByIp)
+      if (!times.some((t) => now - t < RATE_WINDOW_MS)) hitsByIp.delete(key);
+  }
+  return false;
+}
 
 async function catalogue() {
   try {
+    const hiddenStores = await deactivatedStoreIds();
+    const filter = { stock: { $gt: 0 } };
+    if (hiddenStores.length) filter.storeId = { $nin: hiddenStores };
     const products = await (await col("products"))
-      .find({ stock: { $gt: 0 } })
+      .find(filter)
       .sort({ isFeatured: -1, ratingAvg: -1 })
       .limit(40)
       .toArray();
@@ -40,8 +65,13 @@ function fallbackReply(message, products) {
 router.post(
   "/chat",
   asyncHandler(async (req, res) => {
-    const messages = Array.isArray(req.body?.messages) ? req.body.messages.slice(-12) : [];
+    if (rateLimited(req.ip || req.socket?.remoteAddress || "unknown"))
+      throw new ApiError(429, "Too many messages. Please wait a minute and try again.");
+    let messages = Array.isArray(req.body?.messages) ? req.body.messages.slice(-12) : [];
+    if (!messages.length && typeof req.body?.message === "string")
+      messages = [{ role: "user", content: req.body.message }];
     const lastUser = [...messages].reverse().find((m) => m.role === "user")?.content || "";
+    if (!String(lastUser).trim()) throw new ApiError(400, "Message cannot be empty");
     const products = await catalogue();
 
     if (!env.geminiApiKey) {
@@ -58,7 +88,7 @@ router.post(
 Help customers with grocery questions, weekly shopping lists, meal-based suggestions, product units/quantities and alternatives when an item is unavailable.
 Recommend products ONLY from this live catalogue when suggesting items to buy, with name, unit, price and store:
 ${catalogueText || "(catalogue temporarily unavailable)"}
-Keep answers friendly, concise and practical. If asked something unrelated to groceries/food/shopping, politely steer back.`;
+Keep answers friendly, concise and practical. Reply in plain text only — no markdown, no asterisks, no headings; use simple line breaks and hyphens for lists. If asked something unrelated to groceries/food/shopping, politely steer back.`;
 
     try {
       const response = await fetch(

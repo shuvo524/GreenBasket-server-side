@@ -8,8 +8,13 @@ const {
   toObjectId,
   slugify,
   ORDER_STATUSES,
+  orderTransitionError,
+  parseInteger,
+  isValidPhone,
+  fillSalesByDay,
+  salesWindowStart,
 } = require("../utils/helpers");
-const { restoreStock } = require("../services/orders");
+const { cancelOrder, syncCodDelivered } = require("../services/orders");
 
 router.use(requireAuth, requireRole("manager"));
 
@@ -87,7 +92,7 @@ router.get(
       orders.aggregate([{ $match: { storeId } }, { $group: { _id: "$status", count: { $sum: 1 } } }]).toArray(),
       orders
         .aggregate([
-          { $match: { storeId, status: { $ne: "Cancelled" } } },
+          { $match: { storeId, status: { $ne: "Cancelled" }, createdAt: { $gte: salesWindowStart(14) } } },
           {
             $group: {
               _id: { $dateToString: { format: "%Y-%m-%d", date: "$createdAt" } },
@@ -96,7 +101,6 @@ router.get(
             },
           },
           { $sort: { _id: 1 } },
-          { $limit: 14 },
         ])
         .toArray(),
       orders.find({ storeId }).sort({ createdAt: -1 }).limit(5).toArray(),
@@ -112,7 +116,7 @@ router.get(
       completedOrders: orderAgg?.completedOrders || 0,
       totalSales: orderAgg?.totalSales || 0,
       ordersByStatus,
-      salesByDay,
+      salesByDay: fillSalesByDay(salesByDay, 14),
       recentOrders,
     });
   })
@@ -126,14 +130,16 @@ router.post(
   asyncHandler(async (req, res) => {
     if (await myStore(req)) throw new ApiError(409, "You already have a store");
     const { name, description = "", image = "", address = "", phone = "" } = req.body || {};
-    if (!name?.trim()) throw new ApiError(400, "Store name is required");
+    if (!String(name || "").trim()) throw new ApiError(400, "Store name is required");
+    if (String(phone).trim() && !isValidPhone(phone))
+      throw new ApiError(400, "Please enter a valid phone number (6-15 digits)");
     const store = {
-      name: name.trim(),
+      name: String(name).trim(),
       slug: slugify(name),
-      description,
-      image,
-      address,
-      phone,
+      description: String(description).trim(),
+      image: String(image).trim(),
+      address: String(address).trim(),
+      phone: String(phone).trim(),
       managerId: req.user.id,
       managerName: req.user.name,
       isActive: true,
@@ -155,7 +161,12 @@ router.patch(
     const store = await requireStore(req);
     const allowed = ["name", "description", "image", "address", "phone"];
     const update = {};
-    for (const key of allowed) if (req.body?.[key] !== undefined) update[key] = req.body[key];
+    for (const key of allowed)
+      if (req.body?.[key] !== undefined) update[key] = String(req.body[key]).trim();
+    if (update.name !== undefined && !update.name)
+      throw new ApiError(400, "Store name cannot be empty");
+    if (update.phone && !isValidPhone(update.phone))
+      throw new ApiError(400, "Please enter a valid phone number (6-15 digits)");
     if (update.name) update.slug = slugify(update.name);
     update.updatedAt = new Date();
     await (await col("stores")).updateOne({ _id: store._id }, { $set: update });
@@ -172,25 +183,39 @@ router.patch(
 function validateProduct(body, partial = false) {
   const out = {};
   const fields = ["name", "description", "category", "image", "unit"];
-  for (const f of fields) if (body[f] !== undefined) out[f] = String(body[f]).trim();
-  for (const f of ["price", "discountedPrice", "stock"])
-    if (body[f] !== undefined) out[f] = Number(body[f]);
+  for (const f of fields) if (body[f] !== undefined) out[f] = String(body[f] ?? "").trim();
+  for (const f of ["price", "discountedPrice"])
+    if (body[f] !== undefined)
+      out[f] = body[f] === null || body[f] === "" ? 0 : Number(body[f]);
+  if (body.stock !== undefined) {
+    const stock = parseInteger(body.stock);
+    if (stock === null || stock < 0)
+      throw new ApiError(400, "Stock must be a whole number of 0 or more");
+    out.stock = stock;
+  }
   if (body.isFeatured !== undefined) out.isFeatured = Boolean(body.isFeatured);
   if (!partial) {
     for (const f of ["name", "category", "image", "unit"])
       if (!out[f]) throw new ApiError(400, `${f} is required`);
     if (!(out.price > 0)) throw new ApiError(400, "A valid price is required");
   }
-  if (out.price !== undefined && !(out.price > 0)) throw new ApiError(400, "Price must be positive");
-  if (out.stock !== undefined && (!Number.isFinite(out.stock) || out.stock < 0))
-    throw new ApiError(400, "Stock cannot be negative");
+  // Partial updates may not blank out required text fields.
+  for (const f of ["name", "category", "unit"])
+    if (out[f] !== undefined && !out[f]) throw new ApiError(400, `${f} cannot be empty`);
+  if (out.price !== undefined && (!Number.isFinite(out.price) || !(out.price > 0)))
+    throw new ApiError(400, "Price must be greater than 0");
   if (out.discountedPrice !== undefined) {
-    if (out.discountedPrice < 0) throw new ApiError(400, "Discounted price cannot be negative");
-    const base = out.price;
-    if (base && out.discountedPrice >= base)
+    if (!Number.isFinite(out.discountedPrice) || out.discountedPrice < 0)
+      throw new ApiError(400, "Discounted price cannot be negative");
+    if (out.price && out.discountedPrice >= out.price)
       throw new ApiError(400, "Discounted price must be lower than the regular price");
   }
   return out;
+}
+
+async function assertCategoryExists(category) {
+  const found = await (await col("categories")).findOne({ name: category });
+  if (!found) throw new ApiError(400, `Category "${category}" does not exist`);
 }
 
 router.get(
@@ -211,6 +236,7 @@ router.post(
   asyncHandler(async (req, res) => {
     const store = await requireStore(req);
     const data = validateProduct(req.body || {});
+    await assertCategoryExists(data.category);
     const product = {
       ...data,
       slug: slugify(data.name),
@@ -236,6 +262,14 @@ router.patch(
     const _id = toObjectId(req.params.id);
     if (!_id) throw new ApiError(400, "Invalid product id");
     const data = validateProduct(req.body || {}, true);
+    if (data.category !== undefined) await assertCategoryExists(data.category);
+    const existing = await (await col("products")).findOne({ _id, storeId: String(store._id) });
+    if (!existing) throw new ApiError(404, "Product not found in your store");
+    const mergedPrice = data.price !== undefined ? data.price : existing.price;
+    const mergedDiscount =
+      data.discountedPrice !== undefined ? data.discountedPrice : existing.discountedPrice || 0;
+    if (mergedDiscount > 0 && mergedDiscount >= mergedPrice)
+      throw new ApiError(400, "Discounted price must be lower than the regular price");
     if (data.name) data.slug = slugify(data.name);
     data.updatedAt = new Date();
     const result = await (await col("products")).findOneAndUpdate(
@@ -243,7 +277,6 @@ router.patch(
       { $set: data },
       { returnDocument: "after" }
     );
-    if (!result) throw new ApiError(404, "Product not found in your store");
     ok(res, result);
   })
 );
@@ -284,16 +317,25 @@ router.patch(
     const orders = await col("orders");
     const order = await orders.findOne({ _id, storeId: String(store._id) });
     if (!order) throw new ApiError(404, "Order not found in your store");
-    if (["Delivered", "Cancelled"].includes(order.status))
-      throw new ApiError(400, `A ${order.status.toLowerCase()} order cannot be changed`);
-    const update = { status };
-    // COD orders are collected on delivery.
-    if (status === "Delivered" && order.paymentMethod === "COD") update.paymentStatus = "Paid";
+    const transitionError = orderTransitionError(order.status, status);
+    if (transitionError) throw new ApiError(400, transitionError);
+
+    if (status === "Cancelled") {
+      // Paid orders go to Refund Pending; stock/coupon/transaction sync inside.
+      const cancelled = await cancelOrder(order, {
+        reason: "Cancelled by store",
+        ...(order.paymentStatus === "Paid" ? { paymentStatus: "Refund Pending" } : {}),
+      });
+      return ok(res, cancelled || (await orders.findOne({ _id })));
+    }
+
     await orders.updateOne(
       { _id },
-      { $set: update, $push: { statusHistory: { status, at: new Date() } } }
+      { $set: { status }, $push: { statusHistory: { status, at: new Date() } } }
     );
-    if (status === "Cancelled") await restoreStock(order.items);
+    // COD orders are collected on delivery: transaction becomes Paid too.
+    if (status === "Delivered" && order.paymentMethod === "COD")
+      await syncCodDelivered(order);
     ok(res, await orders.findOne({ _id }));
   })
 );

@@ -1,6 +1,5 @@
 const router = require("express").Router();
 const { col } = require("../config/db");
-const env = require("../config/env");
 const stripe = require("../config/stripe");
 const { requireAuth, requireRole } = require("../middleware/auth");
 const {
@@ -10,9 +9,17 @@ const {
   toObjectId,
   priceBreakdown,
   orderNumber,
+  isValidPhone,
+  parseInteger,
 } = require("../utils/helpers");
 const { enrichedCart, clearCart } = require("../services/cart");
-const { decrementStock, restoreStock, recordTransaction } = require("../services/orders");
+const {
+  decrementStock,
+  restoreStock,
+  recordTransaction,
+  cancelOrder,
+  createStripeCheckoutSession,
+} = require("../services/orders");
 
 router.use(requireAuth);
 
@@ -22,8 +29,10 @@ router.post(
   requireRole("customer"),
   asyncHandler(async (req, res) => {
     const { customerName, phone, address, paymentMethod = "COD", couponCode } = req.body || {};
-    if (!customerName?.trim() || !phone?.trim() || !address?.trim())
+    if (!String(customerName || "").trim() || !String(phone || "").trim() || !String(address || "").trim())
       throw new ApiError(400, "Delivery name, contact number and address are required");
+    if (!isValidPhone(phone))
+      throw new ApiError(400, "Please enter a valid contact number (6-15 digits)");
     if (!["COD", "Stripe"].includes(paymentMethod))
       throw new ApiError(400, "Payment method must be COD or Stripe");
     if (paymentMethod === "Stripe" && !stripe)
@@ -31,9 +40,12 @@ router.post(
 
     const cart = await enrichedCart(req.user.id);
     if (!cart.items.length) throw new ApiError(400, "Your cart is empty");
-    for (const item of cart.items)
+    for (const item of cart.items) {
+      if (parseInteger(item.qty) === null || item.qty < 1)
+        throw new ApiError(400, `Invalid quantity for ${item.name}. Please update your cart.`);
       if (item.qty > item.stock)
         throw new ApiError(400, `Only ${item.stock} unit(s) of ${item.name} available`);
+    }
 
     let coupon = null;
     if (couponCode) {
@@ -51,9 +63,10 @@ router.post(
     let order = {
       orderNumber: orderNumber(),
       customerId: req.user.id,
-      customerName: customerName.trim(),
-      phone: phone.trim(),
-      address: address.trim(),
+      customerName: String(customerName).trim(),
+      customerEmail: req.user.email || "",
+      phone: String(phone).trim(),
+      address: String(address).trim(),
       storeId: cart.storeId,
       storeName: cart.storeName,
       items: cart.items.map(({ productId, name, image, unit, price, qty }) => ({
@@ -96,46 +109,11 @@ router.post(
 
     // Stripe Checkout Session (amounts in BDT paisa)
     try {
-      let discounts;
-      if (order.discount > 0) {
-        const stripeCoupon = await stripe.coupons.create({
-          amount_off: Math.round(order.discount * 100),
-          currency: "bdt",
-          duration: "once",
-          name: order.couponCode || "GreenBasket discount",
-        });
-        discounts = [{ coupon: stripeCoupon.id }];
-      }
-      const session = await stripe.checkout.sessions.create({
-        mode: "payment",
-        payment_method_types: ["card"],
-        customer_email: req.user.email,
-        line_items: [
-          ...order.items.map((i) => ({
-            quantity: i.qty,
-            price_data: {
-              currency: "bdt",
-              unit_amount: Math.round(i.price * 100),
-              product_data: { name: `${i.name} (${i.unit})` },
-            },
-          })),
-          ...(order.deliveryCharge > 0
-            ? [{ quantity: 1, price_data: { currency: "bdt", unit_amount: Math.round(order.deliveryCharge * 100), product_data: { name: "Delivery charge" } } }]
-            : []),
-        ],
-        discounts,
-        metadata: { orderId: String(order._id), orderNumber: order.orderNumber },
-        success_url: `${env.clientUrl}/payment/success?session_id={CHECKOUT_SESSION_ID}`,
-        cancel_url: `${env.clientUrl}/payment/cancel?order=${order.orderNumber}`,
-      });
+      const session = await createStripeCheckoutSession(order, req.user.email);
       await orders.updateOne({ _id: order._id }, { $set: { stripeSessionId: session.id } });
-      return ok(res, { order, checkoutUrl: session.url }, 201);
+      return ok(res, { order: { ...order, stripeSessionId: session.id }, checkoutUrl: session.url }, 201);
     } catch (err) {
-      await restoreStock(order.items);
-      await orders.updateOne(
-        { _id: order._id },
-        { $set: { status: "Cancelled", cancelReason: "Payment session failed" } }
-      );
+      await cancelOrder(order, { reason: "Payment session failed" });
       throw new ApiError(502, "Could not start online payment. Please try Cash on Delivery.");
     }
   })
@@ -163,7 +141,9 @@ router.get(
     const allowed =
       req.user.role === "admin" ||
       order.customerId === req.user.id ||
-      (req.user.role === "manager" && order.storeId === req.user.storeId);
+      (req.user.role === "manager" &&
+        req.user.status !== "deactivated" &&
+        order.storeId === req.user.storeId);
     if (!allowed) throw new ApiError(403, "You do not have permission to view this order");
     ok(res, order);
   })
@@ -178,17 +158,43 @@ router.patch(
     const orders = await col("orders");
     const order = await orders.findOne({ _id, customerId: req.user.id });
     if (!order) throw new ApiError(404, "Order not found");
+    if (order.paymentStatus === "Paid")
+      throw new ApiError(
+        400,
+        "This order is already paid and cannot be cancelled online. Please contact support for a refund."
+      );
     if (order.status !== "Pending")
       throw new ApiError(400, "Only pending orders can be cancelled");
-    await orders.updateOne(
-      { _id },
-      {
-        $set: { status: "Cancelled" },
-        $push: { statusHistory: { status: "Cancelled", at: new Date() } },
-      }
-    );
-    await restoreStock(order.items);
-    ok(res, await orders.findOne({ _id }));
+    const cancelled = await cancelOrder(order, { reason: "Cancelled by customer" });
+    ok(res, cancelled || (await orders.findOne({ _id })));
+  })
+);
+
+// POST /api/orders/:id/pay — fresh Stripe checkout for an unpaid Stripe order
+router.post(
+  "/:id/pay",
+  requireRole("customer"),
+  asyncHandler(async (req, res) => {
+    const _id = toObjectId(req.params.id);
+    if (!_id) throw new ApiError(400, "Invalid order id");
+    const orders = await col("orders");
+    const order = await orders.findOne({ _id, customerId: req.user.id });
+    if (!order) throw new ApiError(404, "Order not found");
+    if (order.paymentStatus === "Paid") throw new ApiError(400, "This order is already paid");
+    if (order.status === "Cancelled") throw new ApiError(400, "A cancelled order cannot be paid");
+    if (order.status === "Delivered") throw new ApiError(400, "A delivered order cannot be paid online");
+    if (order.paymentMethod !== "Stripe")
+      throw new ApiError(400, "Cash on Delivery orders are paid when your order arrives");
+    if (!stripe)
+      throw new ApiError(503, "Online payment is not configured yet. Please contact support.");
+    let session;
+    try {
+      session = await createStripeCheckoutSession(order, req.user.email);
+    } catch {
+      throw new ApiError(502, "Could not start online payment. Please try again shortly.");
+    }
+    await orders.updateOne({ _id }, { $set: { stripeSessionId: session.id } });
+    ok(res, { order: { ...order, stripeSessionId: session.id }, checkoutUrl: session.url });
   })
 );
 

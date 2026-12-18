@@ -71,3 +71,52 @@ test("orderNumber and slugify formats", () => {
   assert.match(orderNumber(() => 0.5), /^GB-\d{6}$/);
   assert.equal(slugify("Dairy & Eggs!"), "dairy-eggs");
 });
+
+const {
+  orderTransitionError,
+  parseInteger,
+  isValidPhone,
+  isValidEmail,
+  fillSalesByDay,
+} = require("../src/utils/helpers");
+
+test("order transitions are forward-only, cancel from non-delivered", () => {
+  assert.equal(orderTransitionError("Pending", "Confirmed"), null);
+  assert.equal(orderTransitionError("Pending", "Processing"), null);
+  assert.equal(orderTransitionError("Processing", "Cancelled"), null);
+  assert.match(orderTransitionError("Processing", "Pending"), /backwards/);
+  assert.match(orderTransitionError("Delivered", "Cancelled"), /delivered/);
+  assert.match(orderTransitionError("Cancelled", "Pending"), /cancelled/);
+  assert.match(orderTransitionError("Pending", "Pending"), /already/);
+  assert.match(orderTransitionError("Pending", "Bogus"), /Invalid/);
+});
+
+test("parseInteger rejects floats and non-numbers", () => {
+  assert.equal(parseInteger(3), 3);
+  assert.equal(parseInteger("3"), 3);
+  assert.equal(parseInteger(0), 0);
+  assert.equal(parseInteger(2.5), null);
+  assert.equal(parseInteger("2.5"), null);
+  assert.equal(parseInteger(""), null);
+  assert.equal(parseInteger(true), null);
+  assert.equal(parseInteger(undefined), null);
+});
+
+test("phone and email validation", () => {
+  assert.equal(isValidPhone("01782019073"), true);
+  assert.equal(isValidPhone("+880 1782-019073"), true);
+  assert.equal(isValidPhone("123"), false);
+  assert.equal(isValidPhone("call-me"), false);
+  assert.equal(isValidPhone("1234567890123456"), false);
+  assert.equal(isValidEmail("a@b.com"), true);
+  assert.equal(isValidEmail("a@b"), false);
+  assert.equal(isValidEmail(" a@b.com "), true);
+});
+
+test("fillSalesByDay returns 14 zero-filled days", () => {
+  const now = new Date(Date.UTC(2026, 11, 18, 12));
+  const filled = fillSalesByDay([{ _id: "2026-12-18", sales: 500, orders: 2 }], 14, now);
+  assert.equal(filled.length, 14);
+  assert.deepEqual(filled[0], { _id: "2026-12-05", sales: 0, orders: 0 });
+  assert.deepEqual(filled[13], { _id: "2026-12-18", sales: 500, orders: 2 });
+});

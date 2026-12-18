@@ -1,7 +1,15 @@
 const router = require("express").Router();
 const { col } = require("../config/db");
 const { requireAuth, requireRole } = require("../middleware/auth");
-const { ApiError, asyncHandler, ok, toObjectId } = require("../utils/helpers");
+const {
+  ApiError,
+  asyncHandler,
+  ok,
+  toObjectId,
+  parseInteger,
+  fillSalesByDay,
+  salesWindowStart,
+} = require("../utils/helpers");
 
 router.use(requireAuth, requireRole("admin"));
 
@@ -44,7 +52,7 @@ router.get(
         orders.aggregate([{ $group: { _id: "$status", count: { $sum: 1 } } }]).toArray(),
         orders
           .aggregate([
-            { $match: { status: { $ne: "Cancelled" } } },
+            { $match: { status: { $ne: "Cancelled" }, createdAt: { $gte: salesWindowStart(14) } } },
             {
               $group: {
                 _id: { $dateToString: { format: "%Y-%m-%d", date: "$createdAt" } },
@@ -53,7 +61,6 @@ router.get(
               },
             },
             { $sort: { _id: 1 } },
-            { $limit: 14 },
           ])
           .toArray(),
         orders.find({}).sort({ createdAt: -1 }).limit(5).toArray(),
@@ -68,7 +75,7 @@ router.get(
       deliveredOrders: orderAgg?.deliveredOrders || 0,
       totalRevenue: orderAgg?.totalRevenue || 0,
       ordersByStatus,
-      salesByDay,
+      salesByDay: fillSalesByDay(salesByDay, 14),
       recentOrders,
     });
   })
@@ -122,6 +129,35 @@ router.get(
       .sort({ createdAt: -1 })
       .limit(200)
       .toArray();
+    // Fill customerEmail for older records that were stored without it.
+    const missing = items.filter((t) => !t.customerEmail);
+    if (missing.length) {
+      const orderIds = [...new Set(missing.map((t) => toObjectId(t.orderId)).filter(Boolean))];
+      const orderDocs = orderIds.length
+        ? await (await col("orders"))
+            .find({ _id: { $in: orderIds } }, { projection: { customerEmail: 1, customerId: 1 } })
+            .toArray()
+        : [];
+      const emailByOrder = new Map(orderDocs.map((o) => [String(o._id), o.customerEmail || ""]));
+      const customerIds = [
+        ...new Set(
+          missing
+            .map((t) => t.customerId || orderDocs.find((o) => String(o._id) === t.orderId)?.customerId)
+            .filter(Boolean)
+        ),
+      ];
+      const userDocs = customerIds.length
+        ? await (await col("user"))
+            .find(
+              { _id: { $in: customerIds.map(toObjectId).filter(Boolean) } },
+              { projection: { email: 1 } }
+            )
+            .toArray()
+        : [];
+      const emailByUser = new Map(userDocs.map((u) => [String(u._id), u.email || ""]));
+      for (const t of missing)
+        t.customerEmail = emailByOrder.get(t.orderId) || emailByUser.get(t.customerId) || "";
+    }
     ok(res, items);
   })
 );
@@ -136,21 +172,55 @@ router.get(
 // ---- Coupons CRUD ----
 function validateCoupon(body, partial = false) {
   const out = {};
-  if (body.code !== undefined) out.code = String(body.code).trim().toUpperCase();
-  if (body.discountType !== undefined) out.discountType = body.discountType;
-  for (const f of ["discountValue", "minOrder", "maxDiscount", "usageLimit"])
-    if (body[f] !== undefined) out[f] = Number(body[f]);
-  if (body.expiresAt !== undefined) out.expiresAt = body.expiresAt ? new Date(body.expiresAt) : null;
+  if (body.code !== undefined) out.code = String(body.code ?? "").trim().toUpperCase();
+  if (body.discountType !== undefined) out.discountType = String(body.discountType).trim();
+  for (const f of ["discountValue", "minOrder", "maxDiscount"])
+    if (body[f] !== undefined) out[f] = body[f] === null || body[f] === "" ? 0 : Number(body[f]);
+  if (body.usageLimit !== undefined) {
+    const limit = parseInteger(body.usageLimit);
+    if (limit === null || limit < 0)
+      throw new ApiError(400, "Usage limit must be a whole number of 0 or more");
+    out.usageLimit = limit;
+  }
+  if (body.expiresAt !== undefined) {
+    if (!body.expiresAt) out.expiresAt = null;
+    else {
+      const date = new Date(body.expiresAt);
+      if (Number.isNaN(date.getTime())) throw new ApiError(400, "Expiry date is invalid");
+      out.expiresAt = date;
+    }
+  }
   if (body.isActive !== undefined) out.isActive = Boolean(body.isActive);
   if (!partial) {
     if (!out.code) throw new ApiError(400, "Coupon code is required");
-    if (!["percent", "flat"].includes(out.discountType))
-      throw new ApiError(400, "Discount type must be percent or flat");
-    if (!(out.discountValue > 0)) throw new ApiError(400, "Discount value must be positive");
+    if (!out.discountType) throw new ApiError(400, "Discount type is required");
+    if (out.discountValue === undefined) throw new ApiError(400, "Discount value is required");
+  }
+  // The same rules apply to create and to every field sent on update.
+  if (out.code !== undefined && !/^[A-Z0-9][A-Z0-9_-]{2,29}$/.test(out.code))
+    throw new ApiError(
+      400,
+      "Coupon code must be 3-30 characters using letters, numbers, - or _"
+    );
+  if (out.discountType !== undefined && !["percent", "flat"].includes(out.discountType))
+    throw new ApiError(400, "Discount type must be percent or flat");
+  if (out.discountValue !== undefined) {
+    if (!Number.isFinite(out.discountValue) || !(out.discountValue > 0))
+      throw new ApiError(400, "Discount value must be positive");
     if (out.discountType === "percent" && out.discountValue > 90)
       throw new ApiError(400, "Percent discount cannot exceed 90%");
   }
+  for (const f of ["minOrder", "maxDiscount"])
+    if (out[f] !== undefined && (!Number.isFinite(out[f]) || out[f] < 0))
+      throw new ApiError(400, `${f === "minOrder" ? "Minimum order" : "Maximum discount"} cannot be negative`);
   return out;
+}
+
+async function assertCouponCodeFree(code, excludeId) {
+  const filter = { code };
+  if (excludeId) filter._id = { $ne: excludeId };
+  const existing = await (await col("coupons")).findOne(filter);
+  if (existing) throw new ApiError(409, "A coupon with this code already exists");
 }
 
 router.get(
@@ -164,6 +234,7 @@ router.post(
   "/coupons",
   asyncHandler(async (req, res) => {
     const data = validateCoupon(req.body || {});
+    await assertCouponCodeFree(data.code);
     const coupon = {
       minOrder: 0, maxDiscount: 0, usageLimit: 0, expiresAt: null, isActive: true,
       ...data, usedCount: 0, createdAt: new Date(),
@@ -179,6 +250,11 @@ router.patch(
     const _id = toObjectId(req.params.id);
     if (!_id) throw new ApiError(400, "Invalid coupon id");
     const data = validateCoupon(req.body || {}, true);
+    const existing = await (await col("coupons")).findOne({ _id });
+    if (!existing) throw new ApiError(404, "Coupon not found");
+    // Cross-field rules (e.g. percent cap) use the merged coupon.
+    validateCoupon({ ...existing, ...data });
+    if (data.code && data.code !== existing.code) await assertCouponCodeFree(data.code, _id);
     const result = await (await col("coupons")).findOneAndUpdate(
       { _id },
       { $set: { ...data, updatedAt: new Date() } },

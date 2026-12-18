@@ -26,6 +26,9 @@ async function ensureIndexes() {
     db.collection("reviews").createIndex({ productId: 1, userId: 1 }, { unique: true }),
     db.collection("transactions").createIndex({ createdAt: -1 }),
     db.collection("stores").createIndex({ managerId: 1 }),
+    db.collection("newsletterSubscribers").createIndex({ email: 1 }, { unique: true }),
+    db.collection("transactions").createIndex({ orderId: 1 }),
+    db.collection("user").createIndex({ role: 1, status: 1 }),
   ];
   await Promise.allSettled(jobs);
 }

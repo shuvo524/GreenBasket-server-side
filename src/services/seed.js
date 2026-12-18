@@ -18,7 +18,7 @@ const CATEGORIES = [
   ["Rice & Grains", "photo-1586201375761-83865001e31c"],
   ["Snacks", "photo-1558961363-fa8fdf82db35"],
   ["Beverages", "photo-1544145945-f90425340c7e"],
-  ["Household", "photo-1585421514738-01798e348b17"],
+  ["Household", "photo-1528740561666-dc2479dc08ab"],
 ];
 
 const STORES = [
@@ -63,17 +63,27 @@ const PRODUCTS = [
   ["Cheddar Cheese", "Dairy & Eggs", 1, "200 g", 340, 0, 25, "photo-1486297678162-eb2a19b0a32d", false],
   ["Broiler Chicken", "Meat & Fish", 2, "1 kg", 280, 250, 35, "photo-1587593810167-a84920ea0781", true],
   ["Beef (Bone-in)", "Meat & Fish", 2, "1 kg", 750, 0, 20, "photo-1607623814075-e51df1bdc82f", false],
-  ["Rui Fish", "Meat & Fish", 2, "1 kg", 420, 380, 3, "photo-1519708227418-c8fd9a32b7a2", false],
+  ["Rui Fish", "Meat & Fish", 2, "1 kg", 420, 380, 3, "photo-1615141982883-c7ad0e69fd62", false],
   ["Miniket Rice", "Rice & Grains", 1, "5 kg", 380, 350, 100, "photo-1586201375761-83865001e31c", true],
-  ["Red Lentils (Masoor Dal)", "Rice & Grains", 1, "1 kg", 140, 0, 85, "photo-1515543904379-3d757afe72e4", false],
-  ["Whole Wheat Flour (Atta)", "Rice & Grains", 0, "2 kg", 130, 115, 60, "photo-1509440159596-0249088772ff", false],
+  ["Red Lentils (Masoor Dal)", "Rice & Grains", 1, "1 kg", 140, 0, 85, "photo-1631452180519-c014fe946bc7", false],
+  ["Whole Wheat Flour (Atta)", "Rice & Grains", 0, "2 kg", 130, 115, 60, "photo-1610725664285-7c57e6eeac3f", false],
   ["Potato Chips", "Snacks", 1, "150 g", 60, 0, 150, "photo-1566478989037-eec170784d0b", false],
-  ["Roasted Peanuts", "Snacks", 0, "500 g", 160, 140, 50, "photo-1508061253366-f7da158b6d46", false],
+  ["Roasted Peanuts", "Snacks", 0, "500 g", 160, 140, 50, "photo-1567892737950-30c4db37cd89", false],
   ["Orange Juice", "Beverages", 0, "1 L", 140, 120, 65, "photo-1600271886742-f049cd451bba", true],
   ["Green Tea", "Beverages", 2, "100 g", 220, 0, 45, "photo-1564890369478-c89ca6d9cde9", false],
-  ["Dishwashing Liquid", "Household", 1, "500 ml", 110, 95, 80, "photo-1585421514738-01798e348b17", false],
-  ["Laundry Detergent", "Household", 1, "1 kg", 240, 0, 55, "photo-1610557892470-55d9e80c0bce", false],
-  ["Honey (Pure)", "Snacks", 2, "500 g", 550, 480, 30, "photo-1587049352846-4a222e784d38", true],
+  ["Dishwashing Liquid", "Household", 1, "500 ml", 110, 95, 80, "photo-1528740561666-dc2479dc08ab", false],
+  ["Laundry Detergent", "Household", 1, "1 kg", 240, 0, 55, "photo-1626806787461-102c1bfaaea1", false],
+  ["Honey (Pure)", "Snacks", 2, "500 g", 550, 480, 30, "photo-1558642452-9d2a7deb7f62", true],
+];
+
+// Demo reviews (seed only) so popular products show real ratings.
+const SEED_REVIEWS = [
+  { productName: "Fresh Tomato", rating: 5, comment: "Very fresh and juicy, perfect for cooking and salads." },
+  { productName: "Farm Eggs", rating: 5, comment: "Clean, fresh eggs and none were broken. Will order again." },
+  { productName: "Miniket Rice", rating: 4, comment: "Good quality rice, cooks nicely. Delivery was on time." },
+  { productName: "Honey (Pure)", rating: 5, comment: "Thick, pure honey with a lovely natural taste." },
+  { productName: "Banana (Shagor)", rating: 4, comment: "Sweet and ripe, just right for breakfast." },
+  { productName: "Broiler Chicken", rating: 5, comment: "Fresh and well cleaned, ready to cook straight away." },
 ];
 
 async function ensureDemoUser(db, { name, email, password, role, storeId }) {
@@ -188,14 +198,51 @@ async function runSeed(passwords = {}) {
     password: passwords.admin || process.env.SEED_ADMIN_PASSWORD,
     role: "admin",
   });
-  await ensureDemoUser(db, {
+  const customer = await ensureDemoUser(db, {
     name: "GreenBasket Customer",
     email: "customer@greenbasket.com",
     password: passwords.customer || process.env.SEED_CUSTOMER_PASSWORD,
     role: "customer",
   });
 
+  if (customer) {
+    const reviews = db.collection("reviews");
+    let seededReviews = 0;
+    for (const review of SEED_REVIEWS) {
+      const product = await productsCol.findOne({ name: review.productName });
+      if (!product) continue;
+      await reviews.updateOne(
+        { productId: String(product._id), userId: String(customer._id) },
+        {
+          $set: {
+            productId: String(product._id),
+            userId: String(customer._id),
+            userName: customer.name,
+            userImage: customer.image || "",
+            rating: review.rating,
+            comment: review.comment,
+            updatedAt: new Date(),
+          },
+          $setOnInsert: { createdAt: new Date() },
+        },
+        { upsert: true }
+      );
+      const [agg] = await reviews
+        .aggregate([
+          { $match: { productId: String(product._id) } },
+          { $group: { _id: null, avg: { $avg: "$rating" }, count: { $sum: 1 } } },
+        ])
+        .toArray();
+      await productsCol.updateOne(
+        { _id: product._id },
+        { $set: { ratingAvg: Math.round((agg?.avg || 0) * 10) / 10, ratingCount: agg?.count || 0 } }
+      );
+      seededReviews += 1;
+    }
+    console.log(`Seed reviews: ${seededReviews}`);
+  }
+
   console.log("Seed complete.");
 }
 
-module.exports = { runSeed };
+module.exports = { runSeed, CATEGORIES, PRODUCTS, SEED_REVIEWS, img };

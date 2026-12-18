@@ -13,7 +13,10 @@ router.post(
     let image = String(req.body?.image || "");
     if (!image) throw new ApiError(400, "Image data is required");
     image = image.replace(/^data:image\/[a-zA-Z+]+;base64,/, "");
-    if (image.length > 14_000_000) throw new ApiError(413, "Image is too large (max ~10MB)");
+    // 5MB binary limit; base64 inflates size by ~4/3.
+    const approxBytes = Math.floor((image.length * 3) / 4);
+    if (approxBytes > 5 * 1024 * 1024)
+      throw new ApiError(413, "Image is too large. Please upload an image of 5MB or smaller.");
 
     const form = new URLSearchParams();
     form.set("image", image);
@@ -25,7 +28,7 @@ router.post(
     const data = await response.json().catch(() => null);
     if (!response.ok || !data?.data?.url)
       throw new ApiError(502, data?.error?.message || "Image upload failed");
-    ok(res, { url: data.data.url, displayUrl: data.data.display_url, deleteUrl: data.data.delete_url }, 201);
+    ok(res, { url: data.data.url, displayUrl: data.data.display_url }, 201);
   })
 );
 

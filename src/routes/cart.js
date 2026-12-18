@@ -1,7 +1,7 @@
 const router = require("express").Router();
 const { col } = require("../config/db");
 const { requireAuth, requireRole } = require("../middleware/auth");
-const { ApiError, asyncHandler, ok, toObjectId } = require("../utils/helpers");
+const { ApiError, asyncHandler, ok, toObjectId, parseInteger } = require("../utils/helpers");
 const { getCartDoc, enrichedCart, saveCart, clearCart } = require("../services/cart");
 
 router.use(requireAuth, requireRole("customer"));
@@ -16,6 +16,9 @@ router.post(
   "/",
   asyncHandler(async (req, res) => {
     const { productId, qty = 1, replaceStore = false } = req.body || {};
+    const addQty = parseInteger(qty);
+    if (addQty === null || addQty < 1)
+      throw new ApiError(400, "Quantity must be a positive whole number");
     const _id = toObjectId(productId);
     if (!_id) throw new ApiError(400, "Invalid product id");
     const product = await (await col("products")).findOne({ _id });
@@ -34,7 +37,7 @@ router.post(
     if (replaceStore && cart.storeId !== product.storeId) items = [];
 
     const existing = items.find((i) => i.productId === String(_id));
-    const nextQty = (existing?.qty || 0) + Math.max(1, Number(qty) || 1);
+    const nextQty = (existing?.qty || 0) + addQty;
     if (nextQty > product.stock)
       throw new ApiError(400, `Only ${product.stock} unit(s) available in stock`);
     if (existing) existing.qty = nextQty;
@@ -45,28 +48,44 @@ router.post(
   })
 );
 
-// PATCH /api/cart {productId, qty}
+// PATCH /api/cart {productId, qty, replaceStore?} — qty 0 removes the item.
+// Single-store rule applies exactly like POST.
 router.patch(
   "/",
   asyncHandler(async (req, res) => {
-    const { productId, qty } = req.body || {};
+    const { productId, qty, replaceStore = false } = req.body || {};
+    const nextQty = parseInteger(qty);
+    if (nextQty === null || nextQty < 0)
+      throw new ApiError(400, "Quantity must be a whole number of 0 or more");
     const _id = toObjectId(productId);
     if (!_id) throw new ApiError(400, "Invalid product id");
     const product = await (await col("products")).findOne({ _id });
     if (!product) throw new ApiError(404, "Product not found");
-    const cart = await getCartDoc(req.user.id);
-    let items = cart.items || [];
-    const nextQty = Number(qty);
-    if (!Number.isFinite(nextQty) || nextQty < 0) throw new ApiError(400, "Invalid quantity");
     if (nextQty > product.stock)
       throw new ApiError(400, `Only ${product.stock} unit(s) available in stock`);
+    const cart = await getCartDoc(req.user.id);
+    let items = cart.items || [];
+    if (nextQty > 0 && items.length && cart.storeId && cart.storeId !== product.storeId) {
+      if (!replaceStore) {
+        return res.status(409).json({
+          success: false,
+          code: "DIFFERENT_STORE",
+          message: `Your cart has items from ${cart.storeName || "another store"}. Clear it to order from ${product.storeName}.`,
+        });
+      }
+      items = [];
+    }
     if (nextQty === 0) items = items.filter((i) => i.productId !== String(_id));
     else {
       const existing = items.find((i) => i.productId === String(_id));
       if (existing) existing.qty = nextQty;
       else items.push({ productId: String(_id), qty: nextQty });
     }
-    await saveCart(req.user.id, items, items.length ? cart.storeId : "", items.length ? cart.storeName : "");
+    // Keep the cart's store unless it was empty or replaced above.
+    const switchedStore = nextQty > 0 && (!cart.storeId || cart.storeId !== product.storeId);
+    const storeId = items.length ? (switchedStore ? product.storeId : cart.storeId) : "";
+    const storeName = items.length ? (switchedStore ? product.storeName : cart.storeName) : "";
+    await saveCart(req.user.id, items, storeId, storeName);
     ok(res, await enrichedCart(req.user.id));
   })
 );

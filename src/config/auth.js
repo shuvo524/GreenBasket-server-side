@@ -25,7 +25,7 @@ const getAuth = () => {
   secret: env.authSecret,
   baseURL: env.authUrl,
   trustedOrigins: [env.clientUrl],
-  emailAndPassword: { enabled: true },
+  emailAndPassword: { enabled: true, minPasswordLength: 6 },
   socialProviders,
   user: {
     additionalFields: {

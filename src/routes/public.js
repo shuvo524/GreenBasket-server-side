@@ -1,39 +1,107 @@
 const router = require("express").Router();
 const { col } = require("../config/db");
-const { ApiError, asyncHandler, ok, toObjectId, pagination } = require("../utils/helpers");
+const {
+  ApiError,
+  asyncHandler,
+  ok,
+  toObjectId,
+  pagination,
+  EFFECTIVE_PRICE_EXPR,
+  escapeRegex,
+  isValidEmail,
+} = require("../utils/helpers");
+const { deactivatedStoreIds } = require("../services/visibility");
 
 // GET /api/products?search&category&store&minPrice&maxPrice&sort&page&limit&featured&offers
+// Price filter/sort use the EFFECTIVE price (discountedPrice when valid).
+// Search ranks name matches first, then store, category, description.
+// Products of deactivated managers are hidden.
 router.get(
   "/products",
   asyncHandler(async (req, res) => {
     const products = await col("products");
     const { search, category, store, minPrice, maxPrice, sort, featured, offers } = req.query;
-    const filter = {};
-    if (category && category !== "All") filter.category = category;
-    if (store) filter.storeId = String(store);
-    if (featured === "true") filter.isFeatured = true;
-    if (offers === "true") filter.$expr = { $and: [{ $gt: ["$discountedPrice", 0] }, { $lt: ["$discountedPrice", "$price"] }] };
+    const hiddenStores = await deactivatedStoreIds();
+    const match = {};
+    if (category && category !== "All") match.category = String(category).trim();
+    if (store) match.storeId = String(store);
+    if (featured === "true") match.isFeatured = true;
+    if (hiddenStores.length) match.storeId = { ...(match.storeId ? { $eq: match.storeId } : {}), $nin: hiddenStores };
+
+    const pipeline = [{ $match: match }, { $addFields: { effectivePrice: EFFECTIVE_PRICE_EXPR } }];
+
+    if (offers === "true")
+      pipeline.push({
+        $match: { $expr: { $and: [{ $gt: ["$discountedPrice", 0] }, { $lt: ["$discountedPrice", "$price"] }] } },
+      });
+
     if (minPrice || maxPrice) {
-      filter.price = {};
-      if (minPrice) filter.price.$gte = Number(minPrice);
-      if (maxPrice) filter.price.$lte = Number(maxPrice);
+      const priceMatch = {};
+      if (minPrice) {
+        if (!Number.isFinite(Number(minPrice))) throw new ApiError(400, "Invalid minimum price");
+        priceMatch.$gte = Number(minPrice);
+      }
+      if (maxPrice) {
+        if (!Number.isFinite(Number(maxPrice))) throw new ApiError(400, "Invalid maximum price");
+        priceMatch.$lte = Number(maxPrice);
+      }
+      pipeline.push({ $match: { effectivePrice: priceMatch } });
     }
-    if (search) {
-      const rx = { $regex: String(search).replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), $options: "i" };
-      filter.$or = [{ name: rx }, { description: rx }, { category: rx }, { storeName: rx }];
+
+    const searching = Boolean(search && String(search).trim());
+    if (searching) {
+      const pattern = escapeRegex(String(search).trim());
+      const rx = { $regexMatch: { input: { $ifNull: ["$name", ""] }, regex: pattern, options: "i" } };
+      const fieldRx = (field) => ({
+        $regexMatch: { input: { $ifNull: [`$${field}`, ""] }, regex: pattern, options: "i" },
+      });
+      pipeline.push(
+        {
+          $addFields: {
+            searchRank: {
+              $switch: {
+                branches: [
+                  { case: rx, then: 0 },
+                  { case: fieldRx("storeName"), then: 1 },
+                  { case: fieldRx("category"), then: 2 },
+                  { case: fieldRx("description"), then: 3 },
+                ],
+                default: 99,
+              },
+            },
+          },
+        },
+        { $match: { searchRank: { $lt: 99 } } }
+      );
     }
+
     const sortMap = {
-      "price-asc": { price: 1 },
-      "price-desc": { price: -1 },
-      rating: { ratingAvg: -1 },
+      "price-asc": { effectivePrice: 1, createdAt: -1 },
+      "price-desc": { effectivePrice: -1, createdAt: -1 },
+      rating: { ratingAvg: -1, createdAt: -1 },
       name: { name: 1 },
       newest: { createdAt: -1 },
     };
+    const chosenSort = sortMap[sort] || { createdAt: -1 };
     const { page, limit, skip } = pagination(req);
-    const [items, total] = await Promise.all([
-      products.find(filter).sort(sortMap[sort] || { createdAt: -1 }).skip(skip).limit(limit).toArray(),
-      products.countDocuments(filter),
-    ]);
+    const [result] = await products
+      .aggregate([
+        ...pipeline,
+        {
+          $facet: {
+            items: [
+              { $sort: searching ? { searchRank: 1, ...chosenSort } : chosenSort },
+              { $skip: skip },
+              { $limit: limit },
+              { $project: { searchRank: 0 } },
+            ],
+            total: [{ $count: "count" }],
+          },
+        },
+      ])
+      .toArray();
+    const items = result?.items || [];
+    const total = result?.total?.[0]?.count || 0;
     ok(res, items, 200, {
       meta: { page, limit, total, totalPages: Math.max(1, Math.ceil(total / limit)) },
     });
@@ -47,14 +115,14 @@ router.get(
     if (!_id) throw new ApiError(400, "Invalid product id");
     const products = await col("products");
     const product = await products.findOne({ _id });
-    if (!product) throw new ApiError(404, "Product not found");
+    const hiddenStores = await deactivatedStoreIds();
+    if (!product || hiddenStores.includes(product.storeId))
+      throw new ApiError(404, "Product not found");
+    const relatedFilter = { category: product.category, _id: { $ne: _id } };
+    if (hiddenStores.length) relatedFilter.storeId = { $nin: hiddenStores };
     const [reviews, related] = await Promise.all([
       (await col("reviews")).find({ productId: String(_id) }).sort({ createdAt: -1 }).limit(50).toArray(),
-      products
-        .find({ category: product.category, _id: { $ne: _id } })
-        .sort({ ratingAvg: -1 })
-        .limit(8)
-        .toArray(),
+      products.find(relatedFilter).sort({ ratingAvg: -1 }).limit(8).toArray(),
     ]);
     ok(res, { ...product, reviews, related });
   })
@@ -71,7 +139,11 @@ router.get(
 router.get(
   "/stores",
   asyncHandler(async (_req, res) => {
-    const stores = await (await col("stores")).find({}).sort({ createdAt: 1 }).toArray();
+    const hiddenStores = await deactivatedStoreIds();
+    const filter = hiddenStores.length
+      ? { _id: { $nin: hiddenStores.map(toObjectId).filter(Boolean) } }
+      : {};
+    const stores = await (await col("stores")).find(filter).sort({ createdAt: 1 }).toArray();
     ok(res, stores);
   })
 );
@@ -81,14 +153,44 @@ router.get(
   asyncHandler(async (req, res) => {
     const _id = toObjectId(req.params.id);
     if (!_id) throw new ApiError(400, "Invalid store id");
+    const hiddenStores = await deactivatedStoreIds();
     const store = await (await col("stores")).findOne({ _id });
-    if (!store) throw new ApiError(404, "Store not found");
+    if (!store || hiddenStores.includes(String(_id))) throw new ApiError(404, "Store not found");
     const products = await (await col("products"))
       .find({ storeId: String(_id) })
       .sort({ createdAt: -1 })
       .limit(60)
       .toArray();
     ok(res, { ...store, products });
+  })
+);
+
+// POST /api/newsletter {email} — public subscribe, duplicates are a success.
+router.post(
+  "/newsletter",
+  asyncHandler(async (req, res) => {
+    const email = String(req.body?.email || "").trim().toLowerCase();
+    if (!isValidEmail(email)) throw new ApiError(400, "Please enter a valid email address");
+    const subscribers = await col("newsletterSubscribers");
+    const existing = await subscribers.findOne({ email });
+    if (existing)
+      return ok(
+        res,
+        { email, subscribed: true, alreadySubscribed: true },
+        200,
+        { message: "You are already subscribed to our newsletter" }
+      );
+    await subscribers.updateOne(
+      { email },
+      { $setOnInsert: { email, createdAt: new Date() } },
+      { upsert: true }
+    );
+    ok(
+      res,
+      { email, subscribed: true, alreadySubscribed: false },
+      201,
+      { message: "Subscribed to the GreenBasket newsletter" }
+    );
   })
 );
 
