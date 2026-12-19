@@ -4,14 +4,14 @@ const { col } = require("../config/db");
  * Store ids belonging to deactivated managers. Their products/stores are
  * hidden from the public catalogue (manager APIs already 403 via
  * requireRole). A manager is linked to a store by user.storeId and/or
- * store.managerId, so both are checked. Cached briefly — this runs on
- * every public catalogue request.
+ * store.managerId, so both are checked.
+ *
+ * Deliberately NOT cached: deactivation must hide the store in the very
+ * next catalogue read (a 30s cache left a just-deactivated manager's
+ * products visible in the shop). The user collection is tiny, so this
+ * lookup is cheap next to the product aggregation it guards.
  */
-let cache = { at: 0, storeIds: [] };
-const CACHE_MS = 30 * 1000;
-
 async function deactivatedStoreIds() {
-  if (Date.now() - cache.at < CACHE_MS) return cache.storeIds;
   const users = await col("user");
   const deactivated = await users
     .find({ role: "manager", status: "deactivated" }, { projection: { storeId: 1 } })
@@ -24,8 +24,7 @@ async function deactivatedStoreIds() {
       .toArray();
     for (const store of stores) storeIds.add(String(store._id));
   }
-  cache = { at: Date.now(), storeIds: [...storeIds] };
-  return cache.storeIds;
+  return [...storeIds];
 }
 
 module.exports = { deactivatedStoreIds };

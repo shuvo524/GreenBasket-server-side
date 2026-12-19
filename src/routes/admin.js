@@ -121,14 +121,51 @@ router.patch(
 router.get(
   "/transactions",
   asyncHandler(async (req, res) => {
-    const filter = {};
-    if (req.query.status) filter.status = req.query.status;
-    if (req.query.method) filter.method = req.query.method;
-    const items = await (await col("transactions"))
-      .find(filter)
+    const all = await (await col("transactions"))
+      .find({})
       .sort({ createdAt: -1 })
       .limit(200)
       .toArray();
+    // Reconcile against the order before filtering: legacy records (e.g. a
+    // COD order delivered before transaction sync existed) can sit at
+    // Unpaid while the order itself is Paid, which made the Paid filter
+    // and its total disagree with admin revenue. The order is the source
+    // of truth; heal the transaction row so every later read agrees.
+    const orderIds = [...new Set(all.map((t) => toObjectId(t.orderId)).filter(Boolean))];
+    const orderDocs = orderIds.length
+      ? await (await col("orders"))
+          .find(
+            { _id: { $in: orderIds } },
+            { projection: { status: 1, paymentStatus: 1, customerEmail: 1, customerId: 1 } }
+          )
+          .toArray()
+      : [];
+    const orderById = new Map(orderDocs.map((o) => [String(o._id), o]));
+    for (const t of all) {
+      const order = orderById.get(t.orderId);
+      if (!order) continue;
+      let healed = null;
+      if (order.paymentStatus === "Paid" && t.status !== "Paid") healed = "Paid";
+      else if (
+        order.status === "Cancelled" &&
+        order.paymentStatus === "Cancelled" &&
+        t.status === "Unpaid"
+      )
+        healed = "Cancelled";
+      if (healed) {
+        t.status = healed;
+        t.paymentStatus = healed;
+        await (await col("transactions")).updateOne(
+          { _id: t._id },
+          { $set: { status: healed, paymentStatus: healed, updatedAt: new Date() } }
+        );
+      }
+    }
+    const items = all.filter(
+      (t) =>
+        (!req.query.status || t.status === req.query.status) &&
+        (!req.query.method || t.method === req.query.method)
+    );
     // Fill customerEmail for older records that were stored without it.
     const missing = items.filter((t) => !t.customerEmail);
     if (missing.length) {

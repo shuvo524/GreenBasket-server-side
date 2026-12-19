@@ -12,10 +12,10 @@ const {
 } = require("../utils/helpers");
 const { deactivatedStoreIds } = require("../services/visibility");
 
-// Categories/stores change rarely: CDN cache + short in-memory cache on
-// warm instances so mobile clients don't wait on Mongo. Product responses
-// carry live stock, so they are never cached — an order/cancel must be
-// visible in the very next product read.
+// Categories change rarely: CDN cache + short in-memory cache on warm
+// instances so mobile clients don't wait on Mongo. Product/store responses
+// are never cached — live stock, an order/cancel, or a manager
+// deactivation must be visible in the very next read.
 const memCache = new Map();
 function noStore(_req, res, next) {
   res.set("Cache-Control", "no-store");
@@ -189,9 +189,11 @@ router.get(
   })
 );
 
+// Stores are never cached either: a deactivated manager's store must
+// disappear from the public list in the very next read, like products.
 router.get(
   "/stores",
-  publicCache(60000),
+  noStore,
   asyncHandler(async (_req, res) => {
     const hiddenStores = await deactivatedStoreIds();
     const filter = hiddenStores.length
@@ -204,7 +206,7 @@ router.get(
 
 router.get(
   "/stores/:id",
-  publicCache(),
+  noStore,
   asyncHandler(async (req, res) => {
     const _id = toObjectId(req.params.id);
     if (!_id) throw new ApiError(400, "Invalid store id");
