@@ -13,6 +13,20 @@ async function orderForSession(session) {
   return (await col("orders")).findOne({ _id: orderId });
 }
 
+/**
+ * A session only settles an order when it was created for that order
+ * and for exactly the order total in BDT. (Sessions are created
+ * server-side, but amount/currency are verified anyway so a mismatched
+ * or tampered session can never mark an order paid.)
+ */
+function sessionMatchesOrder(session, order) {
+  return (
+    session.metadata?.orderId === String(order._id) &&
+    session.currency === "bdt" &&
+    session.amount_total === Math.round(Number(order.total) * 100)
+  );
+}
+
 // POST /api/payments/webhook — raw body, signature verified (mounted before JSON parser)
 router.post(
   "/webhook",
@@ -34,16 +48,20 @@ router.post(
       const session = event.data.object;
       if (session.payment_status === "paid") {
         const order = await orderForSession(session);
-        if (order) await markOrderPaid(order, session.payment_intent || session.id);
+        if (order && sessionMatchesOrder(session, order))
+          await markOrderPaid(order, session.payment_intent || session.id);
       }
     }
     if (event.type === "checkout.session.expired") {
       const session = event.data.object;
       const order = await orderForSession(session);
-      // cancelOrder is a no-op for delivered/cancelled orders and restores
-      // stock + coupon exactly once.
-      if (order && order.paymentStatus !== "Paid")
-        await cancelOrder(order, { reason: "Payment session expired" });
+      // Only the order's CURRENT session expiring cancels it. An older
+      // session (replaced via /pay) expiring must not cancel an order
+      // whose newer session is still payable. cancelOrder is a no-op
+      // for delivered/cancelled orders and restores stock + coupon once.
+      const isCurrentSession = !order?.stripeSessionId || order.stripeSessionId === session.id;
+      if (order && isCurrentSession && order.paymentStatus !== "Paid")
+        await cancelOrder(order, { reason: "Payment session expired", requireUnpaid: true });
     }
     res.json({ received: true });
   })
@@ -64,6 +82,8 @@ router.get(
     }
     const order = await orderForSession(session);
     if (!order || order.customerId !== req.user.id) throw new ApiError(404, "Order not found");
+    if (session.payment_status === "paid" && !sessionMatchesOrder(session, order))
+      throw new ApiError(400, "Payment amount does not match this order");
     const updated =
       session.payment_status === "paid"
         ? await markOrderPaid(order, session.payment_intent || session.id)
@@ -95,16 +115,14 @@ router.post(
     if (!order || order.customerId !== req.user.id) throw new ApiError(404, "Order not found");
 
     if (session.payment_status === "paid") {
+      if (!sessionMatchesOrder(session, order))
+        throw new ApiError(400, "Payment amount does not match this order");
       const paid = await markOrderPaid(order, session.payment_intent || session.id);
       return ok(res, { order: paid, cancelled: false, paymentStatus: paid.paymentStatus });
     }
-    if (order.status === "Cancelled")
-      return ok(res, { order, cancelled: true, alreadyCancelled: true });
-    if (order.status === "Delivered")
-      throw new ApiError(400, "A delivered order cannot be cancelled");
-
-    // Session is expired or still unpaid (customer backed out of checkout).
-    // Expire a still-open session so it can never be paid after cancellation.
+    // Expire a still-open session so it can never be paid after
+    // cancellation — including when the order was already cancelled
+    // through another path while this session stayed open.
     if (session.status === "open") {
       try {
         await stripe.checkout.sessions.expire(session.id);
@@ -112,7 +130,19 @@ router.post(
         // Best effort — cancellation below still proceeds.
       }
     }
-    const cancelled = await cancelOrder(order, { reason: "Payment cancelled" });
+    if (order.status === "Cancelled")
+      return ok(res, { order, cancelled: true, alreadyCancelled: true });
+    if (order.status === "Delivered")
+      throw new ApiError(400, "A delivered order cannot be cancelled");
+    // A replaced (non-current) session backing out must not cancel an
+    // order whose newer session is still payable.
+    if (order.stripeSessionId && order.stripeSessionId !== session.id)
+      return ok(res, { order, cancelled: false, paymentStatus: order.paymentStatus });
+
+    const cancelled = await cancelOrder(order, {
+      reason: "Payment cancelled",
+      requireUnpaid: true,
+    });
     ok(res, {
       order: cancelled || order,
       cancelled: Boolean(cancelled),

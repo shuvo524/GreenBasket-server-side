@@ -1,4 +1,5 @@
 const { col } = require("../config/db");
+const { ApiError } = require("../utils/helpers");
 
 /**
  * Store ids belonging to deactivated managers. Their products/stores are
@@ -27,4 +28,15 @@ async function deactivatedStoreIds() {
   return [...storeIds];
 }
 
-module.exports = { deactivatedStoreIds };
+/**
+ * A deactivated manager's products are not just hidden from listings —
+ * they must not be purchasable by direct id either (cart/wishlist/order
+ * by product id previously succeeded after deactivation).
+ */
+async function assertProductPurchasable(product) {
+  const hiddenStores = await deactivatedStoreIds();
+  if (!product || hiddenStores.includes(product.storeId))
+    throw new ApiError(404, "Product not found");
+}
+
+module.exports = { deactivatedStoreIds, assertProductPurchasable };

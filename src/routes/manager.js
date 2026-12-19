@@ -10,6 +10,9 @@ const {
   ORDER_STATUSES,
   orderTransitionError,
   parseInteger,
+  parseMoney,
+  cleanString,
+  isValidImageUrl,
   isValidPhone,
   fillSalesByDay,
   salesWindowStart,
@@ -24,10 +27,33 @@ async function myStore(req) {
     const _id = toObjectId(req.user.storeId);
     if (_id) {
       const store = await stores.findOne({ _id });
-      if (store) return store;
+      // Ownership is verified, never assumed from user.storeId alone:
+      // a storeId pointing at another manager's store grants nothing.
+      if (store && store.managerId === req.user.id) return store;
     }
   }
   return stores.findOne({ managerId: req.user.id });
+}
+
+const STORE_LIMITS = { name: 100, description: 2000, image: 2048, address: 500, phone: 20 };
+
+function validateStoreFields(body, { requireName = false } = {}) {
+  const out = {};
+  for (const [field, max] of Object.entries(STORE_LIMITS)) {
+    if (body?.[field] === undefined) continue;
+    const value = cleanString(body[field], max);
+    if (value === null)
+      throw new ApiError(400, `${field} must be text of at most ${max} characters`);
+    out[field] = value;
+  }
+  if (requireName && !out.name) throw new ApiError(400, "Store name is required");
+  if (out.name !== undefined && !out.name)
+    throw new ApiError(400, "Store name cannot be empty");
+  if (out.image && !isValidImageUrl(out.image))
+    throw new ApiError(400, "Store image must be an http(s) image URL");
+  if (out.phone && !isValidPhone(out.phone))
+    throw new ApiError(400, "Please enter a valid phone number (6-15 digits)");
+  return out;
 }
 
 async function requireStore(req) {
@@ -129,28 +155,35 @@ router.post(
   "/store",
   asyncHandler(async (req, res) => {
     if (await myStore(req)) throw new ApiError(409, "You already have a store");
-    const { name, description = "", image = "", address = "", phone = "" } = req.body || {};
-    if (!String(name || "").trim()) throw new ApiError(400, "Store name is required");
-    if (String(phone).trim() && !isValidPhone(phone))
-      throw new ApiError(400, "Please enter a valid phone number (6-15 digits)");
+    const fields = validateStoreFields(req.body || {}, { requireName: true });
     const store = {
-      name: String(name).trim(),
-      slug: slugify(name),
-      description: String(description).trim(),
-      image: String(image).trim(),
-      address: String(address).trim(),
-      phone: String(phone).trim(),
+      name: fields.name,
+      slug: slugify(fields.name),
+      description: fields.description || "",
+      image: fields.image || "",
+      address: fields.address || "",
+      phone: fields.phone || "",
       managerId: req.user.id,
       managerName: req.user.name,
       isActive: true,
       createdAt: new Date(),
     };
     const { insertedId } = await (await col("stores")).insertOne(store);
+    // Claim the store on the user doc atomically: two concurrent creates
+    // both pass the myStore check above, but only one can claim an empty
+    // storeId — the loser removes its orphan store.
     const userId = toObjectId(req.user.id);
-    await (await col("user")).updateOne(
-      userId ? { _id: userId } : { id: req.user.id },
+    const claimed = await (await col("user")).updateOne(
+      {
+        ...(userId ? { _id: userId } : { id: req.user.id }),
+        $or: [{ storeId: { $exists: false } }, { storeId: null }, { storeId: "" }],
+      },
       { $set: { storeId: String(insertedId) } }
     );
+    if (!claimed.modifiedCount) {
+      await (await col("stores")).deleteOne({ _id: insertedId });
+      throw new ApiError(409, "You already have a store");
+    }
     ok(res, { ...store, _id: insertedId }, 201);
   })
 );
@@ -159,14 +192,8 @@ router.patch(
   "/store",
   asyncHandler(async (req, res) => {
     const store = await requireStore(req);
-    const allowed = ["name", "description", "image", "address", "phone"];
-    const update = {};
-    for (const key of allowed)
-      if (req.body?.[key] !== undefined) update[key] = String(req.body[key]).trim();
-    if (update.name !== undefined && !update.name)
-      throw new ApiError(400, "Store name cannot be empty");
-    if (update.phone && !isValidPhone(update.phone))
-      throw new ApiError(400, "Please enter a valid phone number (6-15 digits)");
+    const update = validateStoreFields(req.body || {});
+    if (!Object.keys(update).length) throw new ApiError(400, "Nothing to update");
     if (update.name) update.slug = slugify(update.name);
     update.updatedAt = new Date();
     await (await col("stores")).updateOne({ _id: store._id }, { $set: update });
@@ -182,30 +209,50 @@ router.patch(
 // ---- Products CRUD (own store only) ----
 function validateProduct(body, partial = false) {
   const out = {};
-  const fields = ["name", "description", "category", "image", "unit"];
-  for (const f of fields) if (body[f] !== undefined) out[f] = String(body[f] ?? "").trim();
-  for (const f of ["price", "discountedPrice"])
-    if (body[f] !== undefined)
-      out[f] = body[f] === null || body[f] === "" ? 0 : Number(body[f]);
+  const textLimits = { name: 150, description: 2000, category: 80, image: 2048, unit: 30 };
+  for (const [f, max] of Object.entries(textLimits)) {
+    if (body[f] === undefined) continue;
+    const value = cleanString(body[f], max);
+    if (value === null)
+      throw new ApiError(400, `${f} must be text of at most ${max} characters`);
+    out[f] = value;
+  }
+  for (const f of ["price", "discountedPrice"]) {
+    if (body[f] === undefined) continue;
+    if (body[f] === null || body[f] === "") {
+      out[f] = 0;
+      continue;
+    }
+    const value = parseMoney(body[f]);
+    if (value === null)
+      throw new ApiError(400, `${f === "price" ? "Price" : "Discounted price"} must be a valid amount`);
+    out[f] = value;
+  }
   if (body.stock !== undefined) {
     const stock = parseInteger(body.stock);
-    if (stock === null || stock < 0)
-      throw new ApiError(400, "Stock must be a whole number of 0 or more");
+    if (stock === null || stock < 0 || stock > 1000000)
+      throw new ApiError(400, "Stock must be a whole number between 0 and 1000000");
     out.stock = stock;
   }
-  if (body.isFeatured !== undefined) out.isFeatured = Boolean(body.isFeatured);
+  if (body.isFeatured !== undefined) {
+    if (typeof body.isFeatured !== "boolean")
+      throw new ApiError(400, "isFeatured must be true or false");
+    out.isFeatured = body.isFeatured;
+  }
   if (!partial) {
     for (const f of ["name", "category", "image", "unit"])
       if (!out[f]) throw new ApiError(400, `${f} is required`);
     if (!(out.price > 0)) throw new ApiError(400, "A valid price is required");
   }
   // Partial updates may not blank out required text fields.
-  for (const f of ["name", "category", "unit"])
+  for (const f of ["name", "category", "image", "unit"])
     if (out[f] !== undefined && !out[f]) throw new ApiError(400, `${f} cannot be empty`);
-  if (out.price !== undefined && (!Number.isFinite(out.price) || !(out.price > 0)))
+  if (out.image && !isValidImageUrl(out.image))
+    throw new ApiError(400, "Product image must be an http(s) image URL");
+  if (out.price !== undefined && !(out.price > 0))
     throw new ApiError(400, "Price must be greater than 0");
   if (out.discountedPrice !== undefined) {
-    if (!Number.isFinite(out.discountedPrice) || out.discountedPrice < 0)
+    if (out.discountedPrice < 0)
       throw new ApiError(400, "Discounted price cannot be negative");
     if (out.price && out.discountedPrice >= out.price)
       throw new ApiError(400, "Discounted price must be lower than the regular price");
@@ -300,7 +347,13 @@ router.get(
     const store = await myStore(req);
     if (!store) return ok(res, []);
     const filter = { storeId: String(store._id) };
-    if (req.query.status) filter.status = req.query.status;
+    if (req.query.status !== undefined) {
+      // Never pass a raw query value into Mongo: ?status[$ne]=Cancelled
+      // parsed into an operator object and bypassed the filter.
+      if (!ORDER_STATUSES.includes(req.query.status))
+        throw new ApiError(400, "Invalid order status");
+      filter.status = req.query.status;
+    }
     const items = await (await col("orders")).find(filter).sort({ createdAt: -1 }).toArray();
     ok(res, items);
   })
@@ -329,10 +382,14 @@ router.patch(
       return ok(res, cancelled || (await orders.findOne({ _id })));
     }
 
-    await orders.updateOne(
-      { _id },
+    // Conditional on the status we validated: a concurrent cancel (or
+    // another transition) must not be overwritten/resurrected.
+    const updated = await orders.updateOne(
+      { _id, storeId: String(store._id), status: order.status },
       { $set: { status }, $push: { statusHistory: { status, at: new Date() } } }
     );
+    if (!updated.modifiedCount)
+      throw new ApiError(409, "Order status just changed. Please refresh and try again.");
     // COD orders are collected on delivery: transaction becomes Paid too.
     if (status === "Delivered" && order.paymentMethod === "COD")
       await syncCodDelivered(order);

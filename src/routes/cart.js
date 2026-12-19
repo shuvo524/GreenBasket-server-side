@@ -2,7 +2,14 @@ const router = require("express").Router();
 const { col } = require("../config/db");
 const { requireAuth, requireRole } = require("../middleware/auth");
 const { ApiError, asyncHandler, ok, toObjectId, parseInteger } = require("../utils/helpers");
-const { getCartDoc, enrichedCart, saveCart, clearCart } = require("../services/cart");
+const {
+  getCartDoc,
+  enrichedCart,
+  saveCart,
+  clearCart,
+  assertNoCheckoutLock,
+} = require("../services/cart");
+const { assertProductPurchasable } = require("../services/visibility");
 
 router.use(requireAuth, requireRole("customer"));
 
@@ -21,8 +28,9 @@ router.post(
       throw new ApiError(400, "Quantity must be a positive whole number");
     const _id = toObjectId(productId);
     if (!_id) throw new ApiError(400, "Invalid product id");
+    await assertNoCheckoutLock(req.user.id);
     const product = await (await col("products")).findOne({ _id });
-    if (!product) throw new ApiError(404, "Product not found");
+    await assertProductPurchasable(product);
     if (product.stock <= 0) throw new ApiError(400, "This product is out of stock");
 
     const cart = await getCartDoc(req.user.id);
@@ -59,8 +67,10 @@ router.patch(
       throw new ApiError(400, "Quantity must be a whole number of 0 or more");
     const _id = toObjectId(productId);
     if (!_id) throw new ApiError(400, "Invalid product id");
+    await assertNoCheckoutLock(req.user.id);
     const product = await (await col("products")).findOne({ _id });
     if (!product) throw new ApiError(404, "Product not found");
+    if (nextQty > 0) await assertProductPurchasable(product);
     if (nextQty > product.stock)
       throw new ApiError(400, `Only ${product.stock} unit(s) available in stock`);
     const cart = await getCartDoc(req.user.id);
@@ -93,6 +103,7 @@ router.patch(
 router.delete(
   "/:productId",
   asyncHandler(async (req, res) => {
+    await assertNoCheckoutLock(req.user.id);
     const cart = await getCartDoc(req.user.id);
     const items = (cart.items || []).filter((i) => i.productId !== req.params.productId);
     await saveCart(req.user.id, items, items.length ? cart.storeId : "", items.length ? cart.storeName : "");
@@ -103,6 +114,7 @@ router.delete(
 router.post(
   "/clear",
   asyncHandler(async (req, res) => {
+    await assertNoCheckoutLock(req.user.id);
     await clearCart(req.user.id);
     ok(res, await enrichedCart(req.user.id));
   })

@@ -129,3 +129,34 @@ test("fillSalesByDay returns 14 zero-filled days", () => {
   assert.deepEqual(filled[0], { _id: "2026-12-05", sales: 0, orders: 0 });
   assert.deepEqual(filled[13], { _id: "2026-12-18", sales: 500, orders: 2 });
 });
+
+const { parseMoney, cleanString, isValidImageUrl } = require("../src/utils/helpers");
+
+test("parseInteger rejects coercion tricks", () => {
+  assert.equal(parseInteger([2]), null);
+  assert.equal(parseInteger({ $gt: 0 }), null);
+  assert.equal(parseInteger("0x10"), null);
+  assert.equal(parseInteger("1e3"), null);
+  assert.equal(parseInteger(" 3 "), 3);
+  assert.equal(parseInteger(10 ** 21), null);
+});
+
+test("parseMoney accepts paisa amounts, rejects abuse", () => {
+  assert.equal(parseMoney(100), 100);
+  assert.equal(parseMoney("10.55"), 10.55);
+  assert.equal(parseMoney(10.555), null);
+  assert.equal(parseMoney(true), null);
+  assert.equal(parseMoney([100]), null);
+  assert.equal(parseMoney(-5), null);
+  assert.equal(parseMoney(1e20), null);
+  assert.equal(parseMoney("1e3"), null);
+});
+
+test("cleanString and image URL validation", () => {
+  assert.equal(cleanString("  Dhaka ", 100), "Dhaka");
+  assert.equal(cleanString({ $gt: "" }, 100), null);
+  assert.equal(cleanString("x".repeat(101), 100), null);
+  assert.equal(isValidImageUrl("https://example.com/a.jpg"), true);
+  assert.equal(isValidImageUrl("javascript:alert(1)"), false);
+  assert.equal(isValidImageUrl("data:image/svg+xml;base64,PHN2Zz4="), false);
+});

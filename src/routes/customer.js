@@ -9,8 +9,12 @@ const {
   couponDiscount,
   parseInteger,
   isValidPhone,
+  cleanString,
+  isValidImageUrl,
 } = require("../utils/helpers");
-const { enrichedCart, getCartDoc, saveCart } = require("../services/cart");
+const { enrichedCart, getCartDoc, saveCart, assertNoCheckoutLock } = require("../services/cart");
+const { deactivatedStoreIds, assertProductPurchasable } = require("../services/visibility");
+const { rateLimit, byUser } = require("../middleware/rateLimit");
 
 router.use(["/customer", "/wishlist", "/reviews", "/coupons", "/profile"], requireAuth);
 
@@ -60,8 +64,11 @@ router.get(
   asyncHandler(async (req, res) => {
     const doc = await (await col("wishlists")).findOne({ customerId: req.user.id });
     const ids = (doc?.productIds || []).map(toObjectId).filter(Boolean);
+    const hiddenStores = await deactivatedStoreIds();
+    const filter = { _id: { $in: ids } };
+    if (hiddenStores.length) filter.storeId = { $nin: hiddenStores };
     const items = ids.length
-      ? await (await col("products")).find({ _id: { $in: ids } }).toArray()
+      ? await (await col("products")).find(filter).toArray()
       : [];
     ok(res, items);
   })
@@ -74,7 +81,13 @@ router.post(
     const _id = toObjectId(req.body?.productId);
     if (!_id) throw new ApiError(400, "Invalid product id");
     const product = await (await col("products")).findOne({ _id });
-    if (!product) throw new ApiError(404, "Product not found");
+    await assertProductPurchasable(product);
+    const existing = await (await col("wishlists")).findOne({ customerId: req.user.id });
+    if (
+      (existing?.productIds?.length || 0) >= 200 &&
+      !existing.productIds.includes(String(_id))
+    )
+      throw new ApiError(400, "Your wishlist is full (200 items)");
     await (await col("wishlists")).updateOne(
       { customerId: req.user.id },
       { $addToSet: { productIds: String(_id) }, $set: { updatedAt: new Date() } },
@@ -103,8 +116,9 @@ router.post(
   asyncHandler(async (req, res) => {
     const _id = toObjectId(req.params.productId);
     if (!_id) throw new ApiError(400, "Invalid product id");
+    await assertNoCheckoutLock(req.user.id);
     const product = await (await col("products")).findOne({ _id });
-    if (!product) throw new ApiError(404, "Product not found");
+    await assertProductPurchasable(product);
     if (product.stock <= 0) throw new ApiError(400, "This product is out of stock");
     const cart = await getCartDoc(req.user.id);
     if (cart.items?.length && cart.storeId && cart.storeId !== product.storeId)
@@ -133,7 +147,9 @@ router.post(
   "/reviews",
   requireRole("customer"),
   asyncHandler(async (req, res) => {
-    const { productId, rating, comment = "" } = req.body || {};
+    const { productId, rating } = req.body || {};
+    const comment = cleanString(req.body?.comment ?? "", 1000);
+    if (comment === null) throw new ApiError(400, "Review comment is too long");
     const _id = toObjectId(productId);
     const stars = parseInteger(rating);
     if (!_id) throw new ApiError(400, "Invalid product id");
@@ -158,7 +174,7 @@ router.post(
           userName: req.user.name,
           userImage: req.user.image,
           rating: stars,
-          comment: String(comment).trim().slice(0, 1000),
+          comment,
           updatedAt: new Date(),
         },
         $setOnInsert: { createdAt: new Date() },
@@ -183,8 +199,10 @@ router.post(
 router.post(
   "/coupons/validate",
   requireRole("customer"),
+  rateLimit({ scope: "coupon-validate", limit: 30, keyFn: byUser }),
   asyncHandler(async (req, res) => {
-    const code = String(req.body?.code || "").trim().toUpperCase();
+    const rawCode = cleanString(req.body?.code ?? "", 30);
+    const code = (rawCode || "").toUpperCase();
     if (!code) throw new ApiError(400, "Coupon code is required");
     const coupon = await (await col("coupons")).findOne({ code });
     if (!coupon) throw new ApiError(400, "Invalid coupon code");
@@ -206,14 +224,22 @@ router.get("/profile", asyncHandler(async (req, res) => ok(res, req.user)));
 router.patch(
   "/profile",
   asyncHandler(async (req, res) => {
-    const { name, image, phone, address } = req.body || {};
+    // Allowlist only — role/status/storeId in the body are ignored, and
+    // every field must be a bounded string (no "[object Object]" names,
+    // javascript: image URLs, or megabyte profile fields).
+    const limits = { name: 100, image: 2048, phone: 20, address: 500 };
     const update = {};
-    if (name !== undefined) update.name = String(name).trim();
-    if (image !== undefined) update.image = String(image).trim();
-    if (phone !== undefined) update.phone = String(phone).trim();
-    if (address !== undefined) update.address = String(address).trim();
+    for (const [field, max] of Object.entries(limits)) {
+      if (req.body?.[field] === undefined) continue;
+      const value = cleanString(req.body[field], max);
+      if (value === null)
+        throw new ApiError(400, `${field} must be text of at most ${max} characters`);
+      update[field] = value;
+    }
     if (update.name !== undefined && !update.name)
       throw new ApiError(400, "Name cannot be empty");
+    if (update.image && !isValidImageUrl(update.image))
+      throw new ApiError(400, "Profile image must be an http(s) image URL");
     if (update.phone && !isValidPhone(update.phone))
       throw new ApiError(400, "Please enter a valid phone number (6-15 digits)");
     if (!Object.keys(update).length) throw new ApiError(400, "Nothing to update");

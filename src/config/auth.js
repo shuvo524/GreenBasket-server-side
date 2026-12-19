@@ -27,6 +27,20 @@ const getAuth = () => {
     // Enforce the password policy on the server too (not just the form):
     // 6+ characters with uppercase + lowercase, else 400.
     before: createAuthMiddleware(async (ctx) => {
+      // Privilege fields are never self-service. `role` is an input field
+      // so customers/managers can choose at sign-up (the create hook
+      // below coerces anything but "manager" to "customer"), but without
+      // this guard POST /api/auth/update-user {role:"admin"} promoted any
+      // customer to admin — verified live. status/storeId are input:false
+      // already; reject all three explicitly.
+      if (ctx.path === "/update-user" && ctx.body) {
+        for (const field of ["role", "status", "storeId"]) {
+          if (field in ctx.body)
+            throw new APIError("FORBIDDEN", {
+              message: "Role and account status cannot be changed from your profile",
+            });
+        }
+      }
       const passwordPaths = {
         "/sign-up/email": "password",
         "/change-password": "newPassword",
@@ -43,8 +57,23 @@ const getAuth = () => {
   baseURL: env.authUrl,
   trustedOrigins: [env.clientUrl],
   emailAndPassword: { enabled: true, minPasswordLength: 6 },
+  // Shared (database) rate limiting: in-memory counters reset per
+  // serverless instance and do not slow credential stuffing.
+  rateLimit: {
+    enabled: true,
+    window: 60,
+    max: 100,
+    storage: "database",
+    customRules: {
+      "/sign-in/email": { window: 60, max: 20 },
+      "/sign-up/email": { window: 60, max: 10 },
+      "/change-password": { window: 60, max: 10 },
+    },
+  },
   socialProviders,
   user: {
+    // Self-service account deletion (password-confirmed by Better Auth).
+    deleteUser: { enabled: true },
     additionalFields: {
       role: { type: "string", required: false, defaultValue: "customer", input: true },
       status: { type: "string", required: false, defaultValue: "active", input: false },
@@ -60,6 +89,15 @@ const getAuth = () => {
           // Only manager/customer may self-register; never admin.
           const role = user.role === "manager" ? "manager" : "customer";
           return { data: { ...user, role, status: "active", storeId: user.storeId || "" } };
+        },
+      },
+      update: {
+        // Defense in depth behind the /update-user guard above: no
+        // Better Auth user update may ever change privilege fields.
+        // (Admin/manager flows set status/storeId directly in Mongo.)
+        before: async (data) => {
+          const { role, status, storeId, ...rest } = data || {};
+          return { data: rest };
         },
       },
     },

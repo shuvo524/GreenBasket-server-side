@@ -77,8 +77,11 @@ function slugify(text) {
 }
 
 function pagination(req, defaultLimit = 12, maxLimit = 60) {
-  const page = Math.max(1, parseInt(req.query.page, 10) || 1);
-  const limit = Math.min(maxLimit, Math.max(1, parseInt(req.query.limit, 10) || defaultLimit));
+  const page = Math.max(1, parseInteger(req.query.page) || 1);
+  const limit = Math.min(
+    maxLimit,
+    Math.max(1, parseInteger(req.query.limit) || defaultLimit)
+  );
   return { page, limit, skip: (page - 1) * limit };
 }
 
@@ -126,20 +129,68 @@ const EFFECTIVE_PRICE_EXPR = {
  * (floats, booleans, blank strings, non-numeric values).
  */
 function parseInteger(value) {
-  if (typeof value === "boolean" || value === null || value === undefined) return null;
-  if (typeof value === "string" && value.trim() === "") return null;
-  const num = Number(value);
-  return Number.isInteger(num) ? num : null;
+  // Strict: only integer numbers and plain decimal integer strings.
+  // Arrays/objects/booleans and hex/scientific strings ("0x10", "1e3")
+  // must not silently coerce into a quantity, stock or rating.
+  if (typeof value === "number")
+    return Number.isSafeInteger(value) ? value : null;
+  if (typeof value === "string" && /^-?\d+$/.test(value.trim())) {
+    const num = Number(value.trim());
+    return Number.isSafeInteger(num) ? num : null;
+  }
+  return null;
+}
+
+const MAX_MONEY = 10000000; // 1 crore BDT — far above any grocery price/order
+
+/**
+ * Parse a money amount (price, discount, coupon value). Accepts numbers
+ * and plain decimal strings with at most 2 decimal places (paisa);
+ * rejects booleans, arrays, objects, hex/scientific notation, negatives
+ * and absurd magnitudes. Returns null when invalid.
+ */
+function parseMoney(value, max = MAX_MONEY) {
+  let num;
+  if (typeof value === "number") num = value;
+  else if (typeof value === "string" && /^\d+(\.\d{1,2})?$/.test(value.trim()))
+    num = Number(value.trim());
+  else return null;
+  if (!Number.isFinite(num) || num < 0 || num > max) return null;
+  // Reject >2dp numbers too (e.g. 10.555) — totals must stay in paisa.
+  if (Math.round(num * 100) !== Math.round(num * 100 * 1e6) / 1e6) return null;
+  return Math.round(num * 100) / 100;
+}
+
+/**
+ * Trimmed string field with a length cap. Returns null for non-strings
+ * (objects/arrays/numbers must not become "[object Object]") and for
+ * values longer than max.
+ */
+function cleanString(value, max) {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed.length > max ? null : trimmed;
+}
+
+/** http(s) image URL only — no javascript:/data:/blob: schemes. */
+function isValidImageUrl(value) {
+  if (typeof value !== "string" || value.length > 2048) return false;
+  try {
+    const url = new URL(value);
+    return url.protocol === "http:" || url.protocol === "https:";
+  } catch {
+    return false;
+  }
 }
 
 /** Basic phone check: digits with optional leading +, spaces/dashes allowed, 6-15 digits. */
 function isValidPhone(phone) {
-  const cleaned = String(phone || "").trim().replace(/[\s-]/g, "");
+  const cleaned = (typeof phone === "string" ? phone : "").trim().replace(/[\s-]/g, "");
   return /^\+?\d{6,15}$/.test(cleaned);
 }
 
 function isValidEmail(email) {
-  return /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(String(email || "").trim());
+  return typeof email === "string" && email.length <= 254 && /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email.trim());
 }
 
 /**
@@ -196,6 +247,10 @@ module.exports = {
   orderTransitionError,
   EFFECTIVE_PRICE_EXPR,
   parseInteger,
+  parseMoney,
+  cleanString,
+  isValidImageUrl,
+  MAX_MONEY,
   isValidPhone,
   isValidEmail,
   passwordError,

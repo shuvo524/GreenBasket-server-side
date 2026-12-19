@@ -29,6 +29,9 @@ async function ensureIndexes() {
     db.collection("newsletterSubscribers").createIndex({ email: 1 }, { unique: true }),
     db.collection("transactions").createIndex({ orderId: 1 }),
     db.collection("user").createIndex({ role: 1, status: 1 }),
+    db.collection("transactions").createIndex({ transactionId: 1 }, { unique: true }),
+    db.collection("rateLimits").createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 }),
+    db.collection("orders").createIndex({ stripeSessionId: 1 }),
   ];
   await Promise.allSettled(jobs);
 }

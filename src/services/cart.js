@@ -1,5 +1,7 @@
 const { col } = require("../config/db");
-const { toObjectId, effectivePrice, priceBreakdown } = require("../utils/helpers");
+const crypto = require("crypto");
+const { toObjectId, effectivePrice, priceBreakdown, ApiError } = require("../utils/helpers");
+const { deactivatedStoreIds } = require("./visibility");
 
 async function getCartDoc(customerId) {
   const carts = await col("carts");
@@ -17,12 +19,15 @@ async function getCartDoc(customerId) {
 async function enrichedCart(customerId) {
   const cart = await getCartDoc(customerId);
   const products = await col("products");
+  const hiddenStores = await deactivatedStoreIds();
   const items = [];
   for (const item of cart.items || []) {
     const _id = toObjectId(item.productId);
     if (!_id) continue;
     const product = await products.findOne({ _id });
-    if (!product) continue;
+    // Deleted products and deactivated stores' products drop out of the
+    // cart, so they can never reach checkout by a stale cart entry.
+    if (!product || hiddenStores.includes(product.storeId)) continue;
     items.push({
       productId: String(product._id),
       name: product.name,
@@ -60,4 +65,85 @@ async function saveCart(customerId, items, storeId = "", storeName = "") {
 
 const clearCart = (customerId) => saveCart(customerId, [], "", "");
 
-module.exports = { getCartDoc, enrichedCart, saveCart, clearCart };
+/**
+ * One checkout at a time per customer. Without this, two concurrent
+ * POST /api/orders with the same cart can both pass the cart/stock
+ * checks and create duplicate orders. The lock lives on the cart doc,
+ * is claimed atomically, and expires so a crashed request cannot wedge
+ * checkout forever.
+ */
+const CHECKOUT_LOCK_MS = 120000;
+
+async function acquireCheckoutLock(customerId) {
+  const carts = await col("carts");
+  const token = crypto.randomUUID();
+  const now = new Date();
+  const claimed = await carts.findOneAndUpdate(
+    {
+      customerId,
+      $or: [
+        { checkoutLockToken: { $exists: false } },
+        { checkoutLockToken: null },
+        { checkoutLockToken: "" },
+        { checkoutLockExpiresAt: { $lt: now } },
+      ],
+    },
+    {
+      $set: {
+        checkoutLockToken: token,
+        checkoutLockExpiresAt: new Date(now.getTime() + CHECKOUT_LOCK_MS),
+      },
+    },
+    { returnDocument: "after" }
+  );
+  if (claimed) return token;
+  // No cart doc yet (checkout attempted with no cart): create one so the
+  // caller gets the proper "cart is empty" error, not a lock conflict.
+  const existing = await carts.findOne({ customerId });
+  if (existing) return null;
+  try {
+    await carts.insertOne({
+      customerId,
+      items: [],
+      storeId: "",
+      storeName: "",
+      checkoutLockToken: token,
+      checkoutLockExpiresAt: new Date(now.getTime() + CHECKOUT_LOCK_MS),
+      updatedAt: now,
+    });
+    return token;
+  } catch (err) {
+    if (err?.code === 11000) return null; // concurrent checkout won
+    throw err;
+  }
+}
+
+async function releaseCheckoutLock(customerId, token) {
+  if (!token) return;
+  const carts = await col("carts");
+  await carts.updateOne(
+    { customerId, checkoutLockToken: token },
+    { $set: { checkoutLockToken: "", checkoutLockExpiresAt: null } }
+  );
+}
+
+/** Cart mutations are refused while a checkout for this cart is running. */
+async function assertNoCheckoutLock(customerId) {
+  const cart = await getCartDoc(customerId);
+  if (
+    cart.checkoutLockToken &&
+    cart.checkoutLockExpiresAt &&
+    new Date(cart.checkoutLockExpiresAt) > new Date()
+  )
+    throw new ApiError(409, "Checkout is in progress. Please wait a moment.");
+}
+
+module.exports = {
+  getCartDoc,
+  enrichedCart,
+  saveCart,
+  clearCart,
+  acquireCheckoutLock,
+  releaseCheckoutLock,
+  assertNoCheckoutLock,
+};

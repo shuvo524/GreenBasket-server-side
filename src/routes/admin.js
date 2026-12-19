@@ -7,6 +7,8 @@ const {
   ok,
   toObjectId,
   parseInteger,
+  parseMoney,
+  cleanString,
   fillSalesByDay,
   salesWindowStart,
 } = require("../utils/helpers");
@@ -136,7 +138,7 @@ router.get(
       ? await (await col("orders"))
           .find(
             { _id: { $in: orderIds } },
-            { projection: { status: 1, paymentStatus: 1, customerEmail: 1, customerId: 1 } }
+            { projection: { status: 1, paymentStatus: 1, customerEmail: 1, customerId: 1, transactionId: 1 } }
           )
           .toArray()
       : [];
@@ -145,7 +147,9 @@ router.get(
       const order = orderById.get(t.orderId);
       if (!order) continue;
       let healed = null;
-      if (order.paymentStatus === "Paid" && t.status !== "Paid") healed = "Paid";
+      const isPrimary =
+        !order.transactionId || t.transactionId === order.transactionId;
+      if (isPrimary && order.paymentStatus === "Paid" && t.status !== "Paid") healed = "Paid";
       else if (
         order.status === "Cancelled" &&
         order.paymentStatus === "Cancelled" &&
@@ -209,25 +213,53 @@ router.get(
 // ---- Coupons CRUD ----
 function validateCoupon(body, partial = false) {
   const out = {};
-  if (body.code !== undefined) out.code = String(body.code ?? "").trim().toUpperCase();
-  if (body.discountType !== undefined) out.discountType = String(body.discountType).trim();
-  for (const f of ["discountValue", "minOrder", "maxDiscount"])
-    if (body[f] !== undefined) out[f] = body[f] === null || body[f] === "" ? 0 : Number(body[f]);
+  if (body.code !== undefined) {
+    const code = cleanString(body.code, 30);
+    if (code === null) throw new ApiError(400, "Coupon code must be text");
+    out.code = code.toUpperCase();
+  }
+  if (body.discountType !== undefined) {
+    const type = cleanString(body.discountType, 20);
+    if (type === null) throw new ApiError(400, "Discount type must be percent or flat");
+    out.discountType = type;
+  }
+  for (const f of ["discountValue", "minOrder", "maxDiscount"]) {
+    if (body[f] === undefined) continue;
+    if (body[f] === null || body[f] === "") {
+      out[f] = 0;
+      continue;
+    }
+    const value = parseMoney(body[f]);
+    if (value === null) throw new ApiError(400, `${f} must be a valid amount`);
+    out[f] = value;
+  }
   if (body.usageLimit !== undefined) {
-    const limit = parseInteger(body.usageLimit);
-    if (limit === null || limit < 0)
-      throw new ApiError(400, "Usage limit must be a whole number of 0 or more");
+    const limit =
+      body.usageLimit === null || body.usageLimit === "" ? 0 : parseInteger(body.usageLimit);
+    if (limit === null || limit < 0 || limit > 1000000)
+      throw new ApiError(400, "Usage limit must be a whole number between 0 and 1000000");
     out.usageLimit = limit;
   }
   if (body.expiresAt !== undefined) {
     if (!body.expiresAt) out.expiresAt = null;
+    else if (
+      typeof body.expiresAt !== "string" &&
+      typeof body.expiresAt !== "number" &&
+      !(body.expiresAt instanceof Date)
+    )
+      throw new ApiError(400, "Expiry date is invalid");
     else {
       const date = new Date(body.expiresAt);
-      if (Number.isNaN(date.getTime())) throw new ApiError(400, "Expiry date is invalid");
+      if (Number.isNaN(date.getTime()) || date.getFullYear() > 2100)
+        throw new ApiError(400, "Expiry date is invalid");
       out.expiresAt = date;
     }
   }
-  if (body.isActive !== undefined) out.isActive = Boolean(body.isActive);
+  if (body.isActive !== undefined) {
+    if (typeof body.isActive !== "boolean")
+      throw new ApiError(400, "isActive must be true or false");
+    out.isActive = body.isActive;
+  }
   if (!partial) {
     if (!out.code) throw new ApiError(400, "Coupon code is required");
     if (!out.discountType) throw new ApiError(400, "Discount type is required");
@@ -242,14 +274,11 @@ function validateCoupon(body, partial = false) {
   if (out.discountType !== undefined && !["percent", "flat"].includes(out.discountType))
     throw new ApiError(400, "Discount type must be percent or flat");
   if (out.discountValue !== undefined) {
-    if (!Number.isFinite(out.discountValue) || !(out.discountValue > 0))
+    if (!(out.discountValue > 0))
       throw new ApiError(400, "Discount value must be positive");
     if (out.discountType === "percent" && out.discountValue > 90)
       throw new ApiError(400, "Percent discount cannot exceed 90%");
   }
-  for (const f of ["minOrder", "maxDiscount"])
-    if (out[f] !== undefined && (!Number.isFinite(out[f]) || out[f] < 0))
-      throw new ApiError(400, `${f === "minOrder" ? "Minimum order" : "Maximum discount"} cannot be negative`);
   return out;
 }
 

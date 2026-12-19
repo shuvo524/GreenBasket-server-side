@@ -4,26 +4,22 @@ const env = require("../config/env");
 const { ApiError, asyncHandler, ok, effectivePrice } = require("../utils/helpers");
 const { deactivatedStoreIds } = require("../services/visibility");
 
-// Simple in-memory rate limit: 20 chat requests per minute per IP.
-const RATE_LIMIT = 20;
-const RATE_WINDOW_MS = 60 * 1000;
-const hitsByIp = new Map();
-
-function rateLimited(ip) {
-  const now = Date.now();
-  const hits = (hitsByIp.get(ip) || []).filter((t) => now - t < RATE_WINDOW_MS);
-  if (hits.length >= RATE_LIMIT) {
-    hitsByIp.set(ip, hits);
-    return true;
-  }
-  hits.push(now);
-  hitsByIp.set(ip, hits);
-  if (hitsByIp.size > 5000) {
-    for (const [key, times] of hitsByIp)
-      if (!times.some((t) => now - t < RATE_WINDOW_MS)) hitsByIp.delete(key);
-  }
-  return false;
-}
+// Shared Mongo-backed limits (per-IP and a global cost cap). In-memory
+// counters reset per serverless instance and were bypassable by
+// rotating across instances — verified live.
+const { rateLimit, byIp } = require("../middleware/rateLimit");
+const aiIpLimit = rateLimit({
+  scope: "ai-ip",
+  limit: 20,
+  keyFn: byIp,
+  message: "Too many messages. Please wait a minute and try again.",
+});
+const aiGlobalLimit = rateLimit({
+  scope: "ai-global",
+  limit: 300,
+  keyFn: () => "all",
+  message: "The assistant is busy right now. Please try again in a minute.",
+});
 
 async function catalogue() {
   try {
@@ -64,14 +60,31 @@ function fallbackReply(message, products) {
 // POST /api/ai/chat {messages: [{role: user|assistant, content}]}
 router.post(
   "/chat",
-  asyncHandler(async (req, res) => {
-    if (rateLimited(req.ip || req.socket?.remoteAddress || "unknown"))
-      throw new ApiError(429, "Too many messages. Please wait a minute and try again.");
-    let messages = Array.isArray(req.body?.messages) ? req.body.messages.slice(-12) : [];
-    if (!messages.length && typeof req.body?.message === "string")
-      messages = [{ role: "user", content: req.body.message }];
+  asyncHandler(async (req, res, next) => {
+    // Validate shape/size first (cheap), then spend rate-limit budget.
+    let raw = Array.isArray(req.body?.messages) ? req.body.messages.slice(-12) : [];
+    if (!raw.length && typeof req.body?.message === "string")
+      raw = [{ role: "user", content: req.body.message }];
+    const messages = raw
+      .filter(
+        (m) =>
+          m &&
+          ["user", "assistant"].includes(m.role) &&
+          typeof m.content === "string" &&
+          m.content.trim()
+      )
+      .map((m) => ({ role: m.role, content: m.content.slice(0, 2000) }));
     const lastUser = [...messages].reverse().find((m) => m.role === "user")?.content || "";
-    if (!String(lastUser).trim()) throw new ApiError(400, "Message cannot be empty");
+    if (!lastUser.trim()) throw new ApiError(400, "Message cannot be empty");
+    req.aiMessages = messages;
+    req.aiLastUser = lastUser;
+    next();
+  }),
+  aiIpLimit,
+  aiGlobalLimit,
+  asyncHandler(async (req, res) => {
+    const messages = req.aiMessages;
+    const lastUser = req.aiLastUser;
     const products = await catalogue();
 
     if (!env.geminiApiKey) {
@@ -103,7 +116,7 @@ Keep answers friendly, concise and practical. Reply in plain text only — no ma
             systemInstruction: { parts: [{ text: systemPrompt }] },
             contents: messages.map((m) => ({
               role: m.role === "assistant" ? "model" : "user",
-              parts: [{ text: String(m.content || "").slice(0, 4000) }],
+              parts: [{ text: m.content }],
             })),
             generationConfig: { temperature: 0.7, maxOutputTokens: 700 },
           }),

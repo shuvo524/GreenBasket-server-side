@@ -11,6 +11,7 @@ const {
   isValidEmail,
 } = require("../utils/helpers");
 const { deactivatedStoreIds } = require("../services/visibility");
+const { rateLimit, byIp } = require("../middleware/rateLimit");
 
 // Categories change rarely: CDN cache + short in-memory cache on warm
 // instances so mobile clients don't wait on Mongo. Product/store responses
@@ -47,8 +48,18 @@ router.get(
   "/products",
   noStore,
   asyncHandler(async (req, res) => {
-    const products = await col("products");
     const { search, category, store, minPrice, maxPrice, sort, featured, offers } = req.query;
+    // Query values must be plain strings — ?search[$regex]=... style
+    // operator objects/arrays are rejected, never passed toward Mongo.
+    for (const [name, value] of Object.entries({
+      search, category, store, minPrice, maxPrice, sort, featured, offers,
+    })) {
+      if (value !== undefined && typeof value !== "string")
+        throw new ApiError(400, `Invalid ${name} parameter`);
+      if (typeof value === "string" && value.length > 200)
+        throw new ApiError(400, `Invalid ${name} parameter`);
+    }
+    const products = await col("products");
     const hiddenStores = await deactivatedStoreIds();
     const match = {};
     if (category && String(category).trim().toLowerCase() !== "all") {
@@ -225,8 +236,10 @@ router.get(
 // POST /api/newsletter {email} — public subscribe, duplicates are a success.
 router.post(
   "/newsletter",
+  rateLimit({ scope: "newsletter", limit: 10, keyFn: byIp }),
   asyncHandler(async (req, res) => {
-    const email = String(req.body?.email || "").trim().toLowerCase();
+    const email =
+      typeof req.body?.email === "string" ? req.body.email.trim().toLowerCase() : "";
     if (!isValidEmail(email)) throw new ApiError(400, "Please enter a valid email address");
     const subscribers = await col("newsletterSubscribers");
     const existing = await subscribers.findOne({ email });
