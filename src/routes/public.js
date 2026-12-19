@@ -237,6 +237,9 @@ router.get(
 router.post(
   "/newsletter",
   rateLimit({ scope: "newsletter", limit: 10, keyFn: byIp }),
+  // Global cap too: behind the client rewrite the per-IP key can be a
+  // rotating proxy egress address, so IP limiting alone is not enough.
+  rateLimit({ scope: "newsletter-global", limit: 60, keyFn: () => "all" }),
   asyncHandler(async (req, res) => {
     const email =
       typeof req.body?.email === "string" ? req.body.email.trim().toLowerCase() : "";

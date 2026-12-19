@@ -16,7 +16,7 @@ const aiIpLimit = rateLimit({
 });
 const aiGlobalLimit = rateLimit({
   scope: "ai-global",
-  limit: 300,
+  limit: 60,
   keyFn: () => "all",
   message: "The assistant is busy right now. Please try again in a minute.",
 });
