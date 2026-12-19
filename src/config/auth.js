@@ -1,6 +1,6 @@
 const env = require("./env");
 const { db } = require("./db");
-const { passwordError } = require("../utils/helpers");
+const { passwordError, personNameError, isValidImageUrl } = require("../utils/helpers");
 
 const socialProviders =
   env.googleClientId && env.googleClientSecret
@@ -33,6 +33,23 @@ const getAuth = () => {
       // this guard POST /api/auth/update-user {role:"admin"} promoted any
       // customer to admin — verified live. status/storeId are input:false
       // already; reject all three explicitly.
+      // Name/image rules match the register/profile forms on every
+      // self-service path, not just PATCH /api/profile.
+      if ((ctx.path === "/update-user" || ctx.path === "/sign-up/email") && ctx.body) {
+        if (ctx.body.name !== undefined && personNameError(ctx.body.name))
+          throw new APIError("BAD_REQUEST", {
+            message: "Name must be between 2 and 100 characters",
+          });
+        if (
+          ctx.body.image !== undefined &&
+          ctx.body.image !== "" &&
+          ctx.body.image !== null &&
+          !isValidImageUrl(ctx.body.image)
+        )
+          throw new APIError("BAD_REQUEST", {
+            message: "Profile image must be an http(s) image URL",
+          });
+      }
       if (ctx.path === "/update-user" && ctx.body) {
         for (const field of ["role", "status", "storeId"]) {
           if (field in ctx.body)

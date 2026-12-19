@@ -103,9 +103,11 @@ router.patch(
 router.delete(
   "/:productId",
   asyncHandler(async (req, res) => {
+    const _id = toObjectId(req.params.productId);
+    if (!_id) throw new ApiError(400, "Invalid product id");
     await assertNoCheckoutLock(req.user.id);
     const cart = await getCartDoc(req.user.id);
-    const items = (cart.items || []).filter((i) => i.productId !== req.params.productId);
+    const items = (cart.items || []).filter((i) => i.productId !== String(_id));
     await saveCart(req.user.id, items, items.length ? cart.storeId : "", items.length ? cart.storeName : "");
     ok(res, await enrichedCart(req.user.id));
   })

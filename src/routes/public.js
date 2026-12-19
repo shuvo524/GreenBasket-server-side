@@ -9,6 +9,7 @@ const {
   EFFECTIVE_PRICE_EXPR,
   escapeRegex,
   isValidEmail,
+  hasControlChars,
 } = require("../utils/helpers");
 const { deactivatedStoreIds } = require("../services/visibility");
 const { rateLimit, byIp } = require("../middleware/rateLimit");
@@ -48,17 +49,32 @@ router.get(
   "/products",
   noStore,
   asyncHandler(async (req, res) => {
-    const { search, category, store, minPrice, maxPrice, sort, featured, offers } = req.query;
+    const { search, category, store, storeId, minPrice, maxPrice, sort, featured, offers } =
+      req.query;
     // Query values must be plain strings — ?search[$regex]=... style
     // operator objects/arrays are rejected, never passed toward Mongo.
+    // Control characters (e.g. search=honey%00x) are rejected too: a NUL
+    // byte inside a Mongo $regexMatch pattern throws a 500.
     for (const [name, value] of Object.entries({
-      search, category, store, minPrice, maxPrice, sort, featured, offers,
+      search, category, store, storeId, minPrice, maxPrice, sort, featured, offers,
+      page: req.query.page, limit: req.query.limit,
     })) {
       if (value !== undefined && typeof value !== "string")
         throw new ApiError(400, `Invalid ${name} parameter`);
-      if (typeof value === "string" && value.length > 200)
+      if (typeof value === "string" && (value.length > 200 || hasControlChars(value)))
         throw new ApiError(400, `Invalid ${name} parameter`);
     }
+    // storeId is accepted as an alias of store; an invalid id must 400
+    // instead of silently returning the full catalogue.
+    if (store && storeId && store !== storeId)
+      throw new ApiError(400, "Invalid store parameter");
+    const storeFilter = store || storeId || "";
+    if (storeFilter && !toObjectId(storeFilter))
+      throw new ApiError(400, "Invalid store parameter");
+    if (featured !== undefined && !["true", "false"].includes(featured))
+      throw new ApiError(400, "Invalid featured parameter");
+    if (offers !== undefined && !["true", "false"].includes(offers))
+      throw new ApiError(400, "Invalid offers parameter");
     const products = await col("products");
     const hiddenStores = await deactivatedStoreIds();
     const match = {};
@@ -86,7 +102,7 @@ router.get(
         };
       }
     }
-    if (store) match.storeId = String(store);
+    if (storeFilter) match.storeId = String(storeFilter);
     if (featured === "true") match.isFeatured = true;
     if (hiddenStores.length) match.storeId = { ...(match.storeId ? { $eq: match.storeId } : {}), $nin: hiddenStores };
 
@@ -100,13 +116,21 @@ router.get(
     if (minPrice || maxPrice) {
       const priceMatch = {};
       if (minPrice) {
-        if (!Number.isFinite(Number(minPrice))) throw new ApiError(400, "Invalid minimum price");
+        if (!/^\d+(\.\d{1,2})?$/.test(minPrice.trim()))
+          throw new ApiError(400, "Invalid minimum price");
         priceMatch.$gte = Number(minPrice);
       }
       if (maxPrice) {
-        if (!Number.isFinite(Number(maxPrice))) throw new ApiError(400, "Invalid maximum price");
+        if (!/^\d+(\.\d{1,2})?$/.test(maxPrice.trim()))
+          throw new ApiError(400, "Invalid maximum price");
         priceMatch.$lte = Number(maxPrice);
       }
+      if (
+        priceMatch.$gte !== undefined &&
+        priceMatch.$lte !== undefined &&
+        priceMatch.$gte > priceMatch.$lte
+      )
+        throw new ApiError(400, "Minimum price cannot exceed maximum price");
       pipeline.push({ $match: { effectivePrice: priceMatch } });
     }
 
@@ -144,6 +168,8 @@ router.get(
       name: { name: 1 },
       newest: { createdAt: -1 },
     };
+    if (sort !== undefined && !sortMap[sort])
+      throw new ApiError(400, "Invalid sort parameter");
     const chosenSort = sortMap[sort] || { createdAt: -1 };
     const { page, limit, skip } = pagination(req);
     const [result] = await products

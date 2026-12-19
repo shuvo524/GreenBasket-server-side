@@ -12,6 +12,7 @@ const {
   isValidPhone,
   parseInteger,
   cleanString,
+  personNameError,
 } = require("../utils/helpers");
 const {
   enrichedCart,
@@ -44,13 +45,18 @@ router.post(
     const customerName = cleanString(body.customerName, 100);
     const phone = cleanString(body.phone, 20);
     const address = cleanString(body.address, 500);
-    const paymentMethod = body.paymentMethod === undefined ? "COD" : body.paymentMethod;
-    if (!customerName || !phone || !address)
-      throw new ApiError(400, "Delivery name, contact number and address are required");
-    if (!isValidPhone(phone))
+    const paymentMethod = body.paymentMethod;
+    // Same rules as the checkout form, enforced server-side: delivery
+    // name 2-100 chars (no markup), full address at least 10 chars,
+    // and paymentMethod is required — no silent COD default.
+    if (personNameError(customerName))
+      throw new ApiError(400, "Delivery name must be between 2 and 100 characters");
+    if (!phone || !isValidPhone(phone))
       throw new ApiError(400, "Please enter a valid contact number (6-15 digits)");
+    if (!address || address.length < 10)
+      throw new ApiError(400, "Please enter your full delivery address (at least 10 characters)");
     if (!["COD", "Stripe"].includes(paymentMethod))
-      throw new ApiError(400, "Payment method must be COD or Stripe");
+      throw new ApiError(400, "Payment method is required and must be COD or Stripe");
     if (paymentMethod === "Stripe" && !stripe)
       throw new ApiError(503, "Online payment is not configured yet. Please choose Cash on Delivery.");
     let couponCode = "";

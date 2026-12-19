@@ -11,6 +11,7 @@ const {
   isValidPhone,
   cleanString,
   isValidImageUrl,
+  personNameError,
 } = require("../utils/helpers");
 const { enrichedCart, getCartDoc, saveCart, assertNoCheckoutLock } = require("../services/cart");
 const { deactivatedStoreIds, assertProductPurchasable } = require("../services/visibility");
@@ -101,11 +102,13 @@ router.delete(
   "/wishlist/:productId",
   requireRole("customer"),
   asyncHandler(async (req, res) => {
+    const _id = toObjectId(req.params.productId);
+    if (!_id) throw new ApiError(400, "Invalid product id");
     await (await col("wishlists")).updateOne(
       { customerId: req.user.id },
-      { $pull: { productIds: req.params.productId } }
+      { $pull: { productIds: String(_id) } }
     );
-    ok(res, { productId: req.params.productId, wishlisted: false });
+    ok(res, { productId: String(_id), wishlisted: false });
   })
 );
 
@@ -236,8 +239,9 @@ router.patch(
         throw new ApiError(400, `${field} must be text of at most ${max} characters`);
       update[field] = value;
     }
-    if (update.name !== undefined && !update.name)
-      throw new ApiError(400, "Name cannot be empty");
+    // Same rule as the profile form: name 2-100 chars, no markup.
+    if (update.name !== undefined && personNameError(update.name))
+      throw new ApiError(400, "Name must be between 2 and 100 characters");
     if (update.image && !isValidImageUrl(update.image))
       throw new ApiError(400, "Profile image must be an http(s) image URL");
     if (update.phone && !isValidPhone(update.phone))

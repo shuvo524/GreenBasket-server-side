@@ -14,7 +14,31 @@ const ok = (res, data, status = 200, extra = {}) =>
   res.status(status).json({ success: true, data, ...extra });
 
 function toObjectId(id) {
-  return ObjectId.isValid(id) ? new ObjectId(id) : null;
+  // Strict 24-hex only: ObjectId.isValid also accepts 12-char strings,
+  // which would turn junk ids like "abcdefghijkl" into a real ObjectId
+  // (404 instead of 400). All ids this API issues are 24-hex.
+  if (id instanceof ObjectId) return id;
+  return typeof id === "string" && /^[0-9a-fA-F]{24}$/.test(id)
+    ? new ObjectId(id)
+    : null;
+}
+
+/** True when the string carries C0/DEL control characters (incl. NUL). */
+function hasControlChars(value) {
+  return typeof value === "string" && /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/.test(value);
+}
+
+/**
+ * Person/delivery name rule shared by profile, sign-up and checkout
+ * (mirrors the UI): 2-100 chars, no angle brackets (script/markup
+ * names) and no control characters. Returns an error message or null.
+ */
+function personNameError(name) {
+  if (typeof name !== "string") return "Name must be between 2 and 100 characters";
+  const value = name.trim();
+  if (value.length < 2 || value.length > 100 || /[<>]/.test(value) || hasControlChars(value))
+    return "Name must be between 2 and 100 characters";
+  return null;
 }
 
 /** Effective selling price of a product. */
@@ -77,11 +101,17 @@ function slugify(text) {
 }
 
 function pagination(req, defaultLimit = 12, maxLimit = 60) {
-  const page = Math.max(1, parseInteger(req.query.page) || 1);
-  const limit = Math.min(
-    maxLimit,
-    Math.max(1, parseInteger(req.query.limit) || defaultLimit)
-  );
+  // Strict: a present page/limit must be a plain positive integer in
+  // range. Silently coercing page=999999999999999999 to page 1 (or
+  // limit=-5 to 1) hides client bugs and once overflowed Mongo's skip.
+  const rawPage = req.query.page;
+  const rawLimit = req.query.limit;
+  const page = rawPage === undefined ? 1 : parseInteger(rawPage);
+  const limit = rawLimit === undefined ? defaultLimit : parseInteger(rawLimit);
+  if (page === null || page < 1 || page > 100000)
+    throw new ApiError(400, "Invalid page parameter");
+  if (limit === null || limit < 1 || limit > maxLimit)
+    throw new ApiError(400, "Invalid limit parameter");
   return { page, limit, skip: (page - 1) * limit };
 }
 
@@ -167,7 +197,7 @@ function parseMoney(value, max = MAX_MONEY) {
  * values longer than max.
  */
 function cleanString(value, max) {
-  if (typeof value !== "string") return null;
+  if (typeof value !== "string" || hasControlChars(value)) return null;
   const trimmed = value.trim();
   return trimmed.length > max ? null : trimmed;
 }
@@ -190,7 +220,31 @@ function isValidPhone(phone) {
 }
 
 function isValidEmail(email) {
-  return typeof email === "string" && email.length <= 254 && /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email.trim());
+  // Strict shape (newsletter junk like "<script>@x.com", "a@b..com",
+  // "a..b@c.com", "a@-x.com" and 65+ char local parts must not pass):
+  // total <= 254, local <= 64 with no leading/trailing/double dots,
+  // domain labels 1-63 alnum/hyphen (no edge hyphens), TLD 2+ letters.
+  if (typeof email !== "string") return false;
+  const value = email.trim();
+  if (!value || value.length > 254 || hasControlChars(value)) return false;
+  const at = value.lastIndexOf("@");
+  if (at <= 0 || at !== value.indexOf("@")) return false;
+  const local = value.slice(0, at);
+  const domain = value.slice(at + 1);
+  if (
+    local.length > 64 ||
+    !/^[A-Za-z0-9.!#$%&'*+\/=?^_`{|}~-]+$/.test(local) ||
+    local.startsWith(".") ||
+    local.endsWith(".") ||
+    local.includes("..")
+  )
+    return false;
+  const labels = domain.split(".");
+  if (labels.length < 2) return false;
+  for (const label of labels) {
+    if (!/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/.test(label)) return false;
+  }
+  return /^[A-Za-z]{2,}$/.test(labels[labels.length - 1]);
 }
 
 /**
@@ -253,6 +307,8 @@ module.exports = {
   MAX_MONEY,
   isValidPhone,
   isValidEmail,
+  hasControlChars,
+  personNameError,
   passwordError,
   escapeRegex,
   fillSalesByDay,

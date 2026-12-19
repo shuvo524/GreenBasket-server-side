@@ -160,3 +160,49 @@ test("cleanString and image URL validation", () => {
   assert.equal(isValidImageUrl("javascript:alert(1)"), false);
   assert.equal(isValidImageUrl("data:image/svg+xml;base64,PHN2Zz4="), false);
 });
+
+const { pagination, personNameError, toObjectId } = require("../src/utils/helpers");
+
+test("pagination rejects overflow, negative and non-integer values", () => {
+  assert.deepEqual(pagination({ query: {} }), { page: 1, limit: 12, skip: 0 });
+  assert.deepEqual(pagination({ query: { page: "3", limit: "8" } }), {
+    page: 3,
+    limit: 8,
+    skip: 16,
+  });
+  for (const query of [
+    { page: "999999999999999999" },
+    { page: "0" },
+    { page: "-1" },
+    { page: "abc" },
+    { page: "1.5" },
+    { limit: "-5" },
+    { limit: "0" },
+    { limit: "61" },
+    { limit: "abc" },
+  ])
+    assert.throws(() => pagination({ query }), /Invalid (page|limit)/);
+});
+
+test("strict email, person name and object id validation", () => {
+  for (const bad of [
+    "script@",
+    "<script>@x.com",
+    "a@b..com",
+    "a..b@c.com",
+    "a@-x.com",
+    "a@x-.com",
+    "a@x.c",
+    `${"a".repeat(65)}@x.com`,
+    `${"a".repeat(500)}@x.com`,
+  ])
+    assert.equal(isValidEmail(bad), false, bad);
+  assert.equal(isValidEmail("first.last+tag@sub.example.com"), true);
+  assert.equal(personNameError("Shuvo Das"), null);
+  assert.match(personNameError("A"), /between 2 and 100/);
+  assert.match(personNameError("<script>alert(1)</script>"), /between 2 and 100/);
+  assert.match(personNameError("x".repeat(5000)), /between 2 and 100/);
+  assert.equal(toObjectId("abc"), null);
+  assert.equal(toObjectId("abcdefghijkl"), null);
+  assert.ok(toObjectId("6b243e1e10c2a8ba4079a953"));
+});
