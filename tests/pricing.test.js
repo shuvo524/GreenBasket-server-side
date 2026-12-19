@@ -77,8 +77,17 @@ const {
   parseInteger,
   isValidPhone,
   isValidEmail,
+  passwordError,
   fillSalesByDay,
 } = require("../src/utils/helpers");
+
+test("password policy needs 6+ chars with uppercase and lowercase", () => {
+  assert.equal(passwordError("Abcdef"), null);
+  assert.match(passwordError("abcdef"), /uppercase/);
+  assert.match(passwordError("ABCDEF"), /lowercase/);
+  assert.match(passwordError("Ab1"), /at least 6/);
+  assert.match(passwordError(""), /at least 6/);
+});
 
 test("order transitions are forward-only, cancel from non-delivered", () => {
   assert.equal(orderTransitionError("Pending", "Confirmed"), null);

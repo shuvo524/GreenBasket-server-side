@@ -88,7 +88,11 @@ async function cancelOrder(order, { reason = "", paymentStatus } = {}) {
   const orders = await col("orders");
   const set = { status: "Cancelled" };
   if (reason) set.cancelReason = reason;
+  // Keep order + transaction payment status aligned: an unpaid cancelled
+  // order is "Cancelled" (not left "Unpaid"); paid orders keep their status
+  // unless the caller overrides (e.g. manager cancel -> "Refund Pending").
   if (paymentStatus) set.paymentStatus = paymentStatus;
+  else if (order.paymentStatus !== "Paid") set.paymentStatus = "Cancelled";
   const claimed = await orders.updateOne(
     { _id: order._id, status: { $nin: ["Delivered", "Cancelled"] } },
     { $set: set, $push: { statusHistory: { status: "Cancelled", at: new Date() } } }

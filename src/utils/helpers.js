@@ -142,6 +142,19 @@ function isValidEmail(email) {
   return /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(String(email || "").trim());
 }
 
+/**
+ * Server-side password policy (requirement): at least 6 characters with
+ * both an uppercase and a lowercase letter. Returns an error message, or
+ * null when the password is acceptable.
+ */
+function passwordError(password) {
+  const value = String(password || "");
+  if (value.length < 6) return "Password must be at least 6 characters long";
+  if (!/[A-Z]/.test(value)) return "Password must contain at least one uppercase letter";
+  if (!/[a-z]/.test(value)) return "Password must contain at least one lowercase letter";
+  return null;
+}
+
 const escapeRegex = (text) => String(text).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 /**
@@ -185,6 +198,7 @@ module.exports = {
   parseInteger,
   isValidPhone,
   isValidEmail,
+  passwordError,
   escapeRegex,
   fillSalesByDay,
   salesWindowStart,

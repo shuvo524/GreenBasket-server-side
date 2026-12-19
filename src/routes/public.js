@@ -12,9 +12,15 @@ const {
 } = require("../utils/helpers");
 const { deactivatedStoreIds } = require("../services/visibility");
 
-// Public catalogue is read-heavy and changes rarely: CDN cache + short
-// in-memory cache on warm instances so mobile clients don't wait on Mongo.
+// Categories/stores change rarely: CDN cache + short in-memory cache on
+// warm instances so mobile clients don't wait on Mongo. Product responses
+// carry live stock, so they are never cached — an order/cancel must be
+// visible in the very next product read.
 const memCache = new Map();
+function noStore(_req, res, next) {
+  res.set("Cache-Control", "no-store");
+  next();
+}
 function publicCache(ttlMs = 30000) {
   return (req, res, next) => {
     res.set("Cache-Control", "public, s-maxage=60, stale-while-revalidate=300");
@@ -39,13 +45,36 @@ function publicCache(ttlMs = 30000) {
 // Products of deactivated managers are hidden.
 router.get(
   "/products",
-  publicCache(),
+  noStore,
   asyncHandler(async (req, res) => {
     const products = await col("products");
     const { search, category, store, minPrice, maxPrice, sort, featured, offers } = req.query;
     const hiddenStores = await deactivatedStoreIds();
     const match = {};
-    if (category && category !== "All") match.category = String(category).trim();
+    if (category && String(category).trim().toLowerCase() !== "all") {
+      // Accept the category name ("Beverages", "Dairy & Eggs") or its slug
+      // ("beverages", "dairy-eggs"), case-insensitively.
+      const raw = String(category).trim();
+      const exact = { $regex: `^${escapeRegex(raw)}$`, $options: "i" };
+      const known = await (await col("categories")).findOne({
+        $or: [{ slug: exact }, { name: exact }],
+      });
+      if (known) {
+        match.category = known.name;
+      } else {
+        const words = raw
+          .toLowerCase()
+          .replace(/[-_]+/g, " ")
+          .replace(/\s*&\s*/g, " ")
+          .split(/\s+/)
+          .filter(Boolean)
+          .map(escapeRegex);
+        match.category = {
+          $regex: `^${words.join("[\\s&]+")}$`,
+          $options: "i",
+        };
+      }
+    }
     if (store) match.storeId = String(store);
     if (featured === "true") match.isFeatured = true;
     if (hiddenStores.length) match.storeId = { ...(match.storeId ? { $eq: match.storeId } : {}), $nin: hiddenStores };
@@ -132,7 +161,7 @@ router.get(
 
 router.get(
   "/products/:id",
-  publicCache(),
+  noStore,
   asyncHandler(async (req, res) => {
     const _id = toObjectId(req.params.id);
     if (!_id) throw new ApiError(400, "Invalid product id");

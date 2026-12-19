@@ -1,5 +1,6 @@
 const env = require("./env");
 const { db } = require("./db");
+const { passwordError } = require("../utils/helpers");
 
 const socialProviders =
   env.googleClientId && env.googleClientSecret
@@ -20,7 +21,23 @@ const getAuth = () => {
     authPromise = (async () => {
       const { betterAuth } = await import("better-auth");
       const { mongodbAdapter } = await import("better-auth/adapters/mongodb");
+      const { createAuthMiddleware, APIError } = await import("better-auth/api");
       return betterAuth({
+  hooks: {
+    // Enforce the password policy on the server too (not just the form):
+    // 6+ characters with uppercase + lowercase, else 400.
+    before: createAuthMiddleware(async (ctx) => {
+      const passwordPaths = {
+        "/sign-up/email": "password",
+        "/change-password": "newPassword",
+        "/reset-password": "newPassword",
+      };
+      const field = passwordPaths[ctx.path];
+      if (!field) return;
+      const error = passwordError(ctx.body?.[field]);
+      if (error) throw new APIError("BAD_REQUEST", { message: error });
+    }),
+  },
   database: mongodbAdapter(db),
   secret: env.authSecret,
   baseURL: env.authUrl,
