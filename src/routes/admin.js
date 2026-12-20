@@ -504,6 +504,7 @@ router.post(
       if (email && email !== o.customerEmail) set.customerEmail = email;
       if (o.status === "Cancelled" && o.paymentStatus !== "Cancelled") set.paymentStatus = "Cancelled";
       if (isTestName(o.customerName)) set.customerName = "GreenBasket Customer";
+      if (/\b(audit|qa|test)\b/i.test(o.address || "")) set.address = "Dhaka, Bangladesh";
       if (Object.keys(set).length) await ordersC.updateOne({ _id: o._id }, { $set: set });
       const txnSet = {};
       if (email) txnSet.customerEmail = email;
