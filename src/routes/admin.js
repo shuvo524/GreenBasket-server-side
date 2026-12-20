@@ -411,17 +411,30 @@ router.post(
     const orphanPaidTxns = txns
       .filter((t) => !keptOrderIds.includes(t.orderId) && !deleteOrderIds.includes(t.orderId) && t.status === "Paid")
       .map((t) => t.orderNumber);
-    const deleteNewsletter = newsletter.filter(
-      (n) => isTestEmail(n.email) || /(^|[._-])(qa|test|audit)([._-]|@)/i.test(n.email || "")
-    );
+    const isJunkEmail = (e) => {
+      const email = e || "";
+      const [local = "", domain = ""] = email.split("@");
+      return (
+        isTestEmail(email) ||
+        /(^|[._-])(qa|test|audit)([._-]|@)/i.test(email) ||
+        /[<>\s]/.test(email) ||
+        email.includes("..") ||
+        /@-/.test(email) ||
+        /-\./.test(email) ||
+        local.length > 30 ||
+        domain.split(".").some((label) => label.length > 30)
+      );
+    };
+    const deleteNewsletter = newsletter.filter((n) => isJunkEmail(n.email));
     const deleteReviews = reviews.filter(
       (r) =>
         testUserIds.includes(r.userId) ||
         isTestName(r.userName || r.name) ||
         testProducts.some((p) => String(p._id) === r.productId)
     );
-    const deleteCarts = carts.filter((c) => testUserIds.includes(c.customerId));
-    const deleteWishlists = wishlists.filter((w) => testUserIds.includes(w.customerId));
+    const keptUserIds = users.filter((u) => !testUserIds.includes(String(u._id))).map((u) => String(u._id));
+    const deleteCarts = carts.filter((c) => !keptUserIds.includes(c.customerId));
+    const deleteWishlists = wishlists.filter((w) => !keptUserIds.includes(w.customerId));
     const deleteCoupons = coupons.filter((c) => /^(qa|test)/i.test(c.code || ""));
 
     const plan = {
