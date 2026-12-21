@@ -14,18 +14,6 @@ const {
 } = require("../utils/helpers");
 
 router.use(requireAuth, requireRole("admin"));
-// POST /api/admin/cleanup-extra-customers — one-time demo cleanup
-router.post("/cleanup-extra-customers", asyncHandler(async (_req,res)=>{
-  const users=await col("user"); const orders=await col("orders");
-  const extras=await users.find({role:"customer",email:{$ne:"customer@greenbasket.com"}}).toArray();
-  let removed=0;
-  for(const u of extras){
-    const n=await orders.countDocuments({customerId:String(u._id)});
-    if(n===0){ await users.deleteOne({_id:u._id}); removed++; }
-  }
-  return ok(res,{removed});
-}));
-
 
 // GET /api/admin/stats — aggregation
 router.get(
