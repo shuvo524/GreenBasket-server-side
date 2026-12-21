@@ -123,6 +123,11 @@ router.patch(
 router.get(
   "/transactions",
   asyncHandler(async (req, res) => {
+    const allowedStatus = ["Paid", "Unpaid", "Cancelled", "Refund Pending"];
+    if (req.query.status && !allowedStatus.includes(req.query.status))
+      throw new ApiError(400, "Invalid transaction status");
+    if (req.query.method && !["COD", "Stripe", "Card"].includes(req.query.method))
+      throw new ApiError(400, "Invalid transaction method");
     const all = await (await col("transactions"))
       .find({})
       .sort({ createdAt: -1 })

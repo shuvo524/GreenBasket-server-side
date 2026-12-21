@@ -76,6 +76,8 @@ router.post(
       .map((m) => ({ role: m.role, content: m.content.slice(0, 2000) }));
     const lastUser = [...messages].reverse().find((m) => m.role === "user")?.content || "";
     if (!lastUser.trim()) throw new ApiError(400, "Message cannot be empty");
+    if (raw.some((m) => typeof m?.content === "string" && m.content.length > 1000))
+      throw new ApiError(400, "Message is too long (maximum 1000 characters)");
     req.aiMessages = messages;
     req.aiLastUser = lastUser;
     next();

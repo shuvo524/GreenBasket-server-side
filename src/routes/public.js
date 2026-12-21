@@ -200,17 +200,18 @@ router.get(
   "/products/:id",
   noStore,
   asyncHandler(async (req, res) => {
-    const _id = toObjectId(req.params.id);
-    if (!_id) throw new ApiError(400, "Invalid product id");
     const products = await col("products");
-    const product = await products.findOne({ _id });
+    const _id = toObjectId(req.params.id);
+    const product = _id
+      ? await products.findOne({ _id })
+      : await products.findOne({ slug: String(req.params.id).toLowerCase() });
     const hiddenStores = await deactivatedStoreIds();
     if (!product || hiddenStores.includes(product.storeId))
       throw new ApiError(404, "Product not found");
-    const relatedFilter = { category: product.category, _id: { $ne: _id } };
+    const relatedFilter = { category: product.category, _id: { $ne: product._id } };
     if (hiddenStores.length) relatedFilter.storeId = { $nin: hiddenStores };
     const [reviews, related] = await Promise.all([
-      (await col("reviews")).find({ productId: String(_id) }).sort({ createdAt: -1 }).limit(50).toArray(),
+      (await col("reviews")).find({ productId: String(product._id) }).sort({ createdAt: -1 }).limit(50).toArray(),
       products.find(relatedFilter).sort({ ratingAvg: -1 }).limit(8).toArray(),
     ]);
     ok(res, { ...product, reviews, related });
