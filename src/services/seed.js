@@ -187,8 +187,10 @@ async function runSeed(passwords = {}) {
     storeId: String(stores[0]._id),
   });
   if (manager) {
-    await storesCol.updateOne(
-      { _id: stores[0]._id },
+    // The demo manager runs every seeded store, so an order placed at
+    // any store can be advanced from the manager dashboard.
+    await storesCol.updateMany(
+      { _id: { $in: stores.map((store) => store._id) } },
       { $set: { managerId: String(manager._id), managerName: manager.name } }
     );
   }

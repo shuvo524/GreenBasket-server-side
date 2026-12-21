@@ -262,16 +262,24 @@ function passwordError(password) {
 
 const escapeRegex = (text) => String(text).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
+/** Sales charts bucket by the shop's calendar day, not UTC. */
+const SALES_TIMEZONE = "Asia/Dhaka";
+const DHAKA_OFFSET_MS = 6 * 60 * 60 * 1000; // Asia/Dhaka is UTC+6, no DST.
+
 /**
  * Fill a salesByDay aggregation result ([{_id: "YYYY-MM-DD", sales, orders}])
- * into the last `days` calendar days (UTC, matching $dateToString default),
- * oldest first, with zeros for days that had no orders.
+ * into the last `days` Asia/Dhaka calendar days (matching the
+ * $dateToString timezone in the stats aggregations), oldest first,
+ * with zeros for days that had no paid orders.
  */
 function fillSalesByDay(rows, days = 14, now = new Date()) {
   const byDay = new Map((rows || []).map((r) => [r._id, r]));
+  const dhakaNow = new Date(now.getTime() + DHAKA_OFFSET_MS);
   const out = [];
   for (let i = days - 1; i >= 0; i--) {
-    const date = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - i));
+    const date = new Date(
+      Date.UTC(dhakaNow.getUTCFullYear(), dhakaNow.getUTCMonth(), dhakaNow.getUTCDate() - i)
+    );
     const key = date.toISOString().slice(0, 10);
     const row = byDay.get(key);
     out.push({ _id: key, sales: row?.sales || 0, orders: row?.orders || 0 });
@@ -279,9 +287,13 @@ function fillSalesByDay(rows, days = 14, now = new Date()) {
   return out;
 }
 
-/** Start (UTC midnight) of the salesByDay window, for $match filtering. */
+/** Start instant (Dhaka midnight) of the salesByDay window, for $match. */
 function salesWindowStart(days = 14, now = new Date()) {
-  return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - (days - 1)));
+  const dhakaNow = new Date(now.getTime() + DHAKA_OFFSET_MS);
+  return new Date(
+    Date.UTC(dhakaNow.getUTCFullYear(), dhakaNow.getUTCMonth(), dhakaNow.getUTCDate() - (days - 1)) -
+      DHAKA_OFFSET_MS
+  );
 }
 
 module.exports = {
@@ -313,6 +325,7 @@ module.exports = {
   escapeRegex,
   fillSalesByDay,
   salesWindowStart,
+  SALES_TIMEZONE,
   DELIVERY_CHARGE,
   FREE_DELIVERY_MIN,
 };

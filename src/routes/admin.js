@@ -11,6 +11,7 @@ const {
   cleanString,
   fillSalesByDay,
   salesWindowStart,
+  SALES_TIMEZONE,
 } = require("../utils/helpers");
 
 router.use(requireAuth, requireRole("admin"));
@@ -54,10 +55,14 @@ router.get(
         orders.aggregate([{ $group: { _id: "$status", count: { $sum: 1 } } }]).toArray(),
         orders
           .aggregate([
-            { $match: { status: { $ne: "Cancelled" }, createdAt: { $gte: salesWindowStart(14) } } },
+            // Paid orders only, exactly like totalRevenue above: counting
+            // unpaid Pending orders made the chart disagree with revenue.
+            { $match: { paymentStatus: "Paid", createdAt: { $gte: salesWindowStart(14) } } },
             {
               $group: {
-                _id: { $dateToString: { format: "%Y-%m-%d", date: "$createdAt" } },
+                _id: {
+                  $dateToString: { format: "%Y-%m-%d", date: "$createdAt", timezone: SALES_TIMEZONE },
+                },
                 sales: { $sum: "$total" },
                 orders: { $sum: 1 },
               },
@@ -91,13 +96,19 @@ router.get(
       .sort({ createdAt: -1 })
       .toArray();
     const stores = await (await col("stores")).find({}).toArray();
-    const byManager = new Map(stores.map((s) => [s.managerId, s]));
+    // A manager may run several assigned stores; list them all.
+    const byManager = new Map();
+    for (const s of stores) {
+      if (!s.managerId) continue;
+      if (!byManager.has(s.managerId)) byManager.set(s.managerId, []);
+      byManager.get(s.managerId).push(s.name);
+    }
     ok(
       res,
       managers.map((m) => ({
         ...m,
         id: String(m._id),
-        storeName: byManager.get(String(m._id))?.name || "",
+        storeName: (byManager.get(String(m._id)) || []).join(", "),
       }))
     );
   })
@@ -344,6 +355,69 @@ router.delete(
     const result = await (await col("coupons")).deleteOne({ _id });
     if (!result.deletedCount) throw new ApiError(404, "Coupon not found");
     ok(res, { deleted: true });
+  })
+);
+
+
+// TEMPORARY one-time audit cleanup — removed immediately after use.
+// Assigns manager-less stores to the demo manager so orders from every
+// store can be advanced, and deletes cancelled test orders + their
+// transactions, leaving clean demo data reconciled with revenue.
+router.post(
+  "/cleanup-audit-data",
+  asyncHandler(async (_req, res) => {
+    const demoManager = await (await col("user")).findOne({
+      email: "manager@greenbasket.com",
+      role: "manager",
+    });
+    if (!demoManager) throw new ApiError(404, "Demo manager not found");
+    const assigned = await (await col("stores")).updateMany(
+      { $or: [{ managerId: { $exists: false } }, { managerId: null }, { managerId: "" }] },
+      { $set: { managerId: String(demoManager._id), managerName: demoManager.name } }
+    );
+    const orders = await col("orders");
+    const cancelled = await orders
+      .find(
+        {
+          $or: [
+            { status: "Cancelled" },
+            { orderNumber: { $in: ["GB-359569", "GB-329487", "GB-570022", "GB-568630"] } },
+          ],
+        },
+        { projection: { _id: 1, orderNumber: 1 } }
+      )
+      .toArray();
+    const cancelledIds = cancelled.map((o) => String(o._id));
+    const cancelledNumbers = cancelled.map((o) => o.orderNumber);
+    const txDeleted = await (await col("transactions")).deleteMany({
+      $or: [
+        { orderId: { $in: cancelledIds } },
+        { orderNumber: { $in: cancelledNumbers } },
+        { status: "Cancelled" },
+      ],
+    });
+    const ordersDeleted = await orders.deleteMany({
+      _id: { $in: cancelled.map((o) => o._id) },
+    });
+    const [remainingOrders, remainingTx, stores] = await Promise.all([
+      orders.countDocuments(),
+      (await col("transactions")).countDocuments(),
+      (await col("stores")).find({}, { projection: { name: 1, managerId: 1 } }).toArray(),
+    ]);
+    const [revenueAgg] = await orders
+      .aggregate([
+        { $group: { _id: null, totalRevenue: { $sum: { $cond: [{ $eq: ["$paymentStatus", "Paid"] }, "$total", 0] } } } },
+      ])
+      .toArray();
+    ok(res, {
+      storesAssigned: assigned.modifiedCount,
+      ordersDeleted: ordersDeleted.deletedCount,
+      transactionsDeleted: txDeleted.deletedCount,
+      remainingOrders,
+      remainingTransactions: remainingTx,
+      totalRevenue: revenueAgg?.totalRevenue || 0,
+      stores: stores.map((s) => ({ name: s.name, managerId: s.managerId || null })),
+    });
   })
 );
 

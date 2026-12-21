@@ -16,23 +16,44 @@ const {
   isValidPhone,
   fillSalesByDay,
   salesWindowStart,
+  SALES_TIMEZONE,
 } = require("../utils/helpers");
 const { cancelOrder, syncCodDelivered } = require("../services/orders");
 
 router.use(requireAuth, requireRole("manager"));
 
+/**
+ * Every store assigned to this manager. Ownership comes only from
+ * store.managerId — a user.storeId pointing at another manager's store
+ * grants nothing. The demo manager runs all three seeded stores, so an
+ * order placed at any of them can be advanced from this dashboard;
+ * a manager still never sees or touches another manager's store.
+ */
+async function myStores(req) {
+  return (await col("stores"))
+    .find({ managerId: req.user.id })
+    .sort({ createdAt: 1 })
+    .toArray();
+}
+
 async function myStore(req) {
-  const stores = await col("stores");
-  if (req.user.storeId) {
-    const _id = toObjectId(req.user.storeId);
-    if (_id) {
-      const store = await stores.findOne({ _id });
-      // Ownership is verified, never assumed from user.storeId alone:
-      // a storeId pointing at another manager's store grants nothing.
-      if (store && store.managerId === req.user.id) return store;
-    }
-  }
-  return stores.findOne({ managerId: req.user.id });
+  const stores = await myStores(req);
+  if (!stores.length) return null;
+  // Primary store: the one recorded on the user doc, when still owned.
+  return stores.find((store) => String(store._id) === String(req.user.storeId || "")) || stores[0];
+}
+
+async function myStoreIds(req) {
+  return (await myStores(req)).map((store) => String(store._id));
+}
+
+/** Resolve an explicitly requested store, only if this manager owns it. */
+async function ownedStore(req, storeId) {
+  if (!storeId) return myStore(req);
+  const stores = await myStores(req);
+  const store = stores.find((item) => String(item._id) === String(storeId));
+  if (!store) throw new ApiError(404, "Store not found in your stores");
+  return store;
 }
 
 const STORE_LIMITS = { name: 100, description: 2000, image: 2048, address: 500, phone: 20 };
@@ -56,25 +77,19 @@ function validateStoreFields(body, { requireName = false } = {}) {
   return out;
 }
 
-async function requireStore(req) {
-  const store = await myStore(req);
-  if (!store) throw new ApiError(400, "Create your store first from My Store");
-  return store;
-}
-
 // GET /api/manager/stats — aggregation
 router.get(
   "/stats",
   asyncHandler(async (req, res) => {
-    const store = await myStore(req);
-    if (!store)
+    const storeIds = await myStoreIds(req);
+    if (!storeIds.length)
       return ok(res, {
         hasStore: false,
         totalProducts: 0, availableProducts: 0, lowStockProducts: 0, outOfStockProducts: 0,
         totalOrders: 0, pendingOrders: 0, completedOrders: 0, totalSales: 0,
         recentOrders: [], ordersByStatus: [], salesByDay: [],
       });
-    const storeId = String(store._id);
+    const storeId = { $in: storeIds };
     const [productAgg] = await (await col("products"))
       .aggregate([
         { $match: { storeId } },
@@ -101,14 +116,10 @@ router.get(
             totalOrders: { $sum: 1 },
             pendingOrders: { $sum: { $cond: [{ $eq: ["$status", "Pending"] }, 1, 0] } },
             completedOrders: { $sum: { $cond: [{ $eq: ["$status", "Delivered"] }, 1, 0] } },
+            // Paid only, matching the sales chart and admin revenue
+            // (COD orders become Paid on delivery).
             totalSales: {
-              $sum: {
-                $cond: [
-                  { $or: [{ $eq: ["$paymentStatus", "Paid"] }, { $eq: ["$status", "Delivered"] }] },
-                  "$total",
-                  0,
-                ],
-              },
+              $sum: { $cond: [{ $eq: ["$paymentStatus", "Paid"] }, "$total", 0] },
             },
           },
         },
@@ -118,10 +129,13 @@ router.get(
       orders.aggregate([{ $match: { storeId } }, { $group: { _id: "$status", count: { $sum: 1 } } }]).toArray(),
       orders
         .aggregate([
-          { $match: { storeId, status: { $ne: "Cancelled" }, createdAt: { $gte: salesWindowStart(14) } } },
+          // Paid orders only: unpaid Pending orders are not sales yet.
+          { $match: { storeId, paymentStatus: "Paid", createdAt: { $gte: salesWindowStart(14) } } },
           {
             $group: {
-              _id: { $dateToString: { format: "%Y-%m-%d", date: "$createdAt" } },
+              _id: {
+                $dateToString: { format: "%Y-%m-%d", date: "$createdAt", timezone: SALES_TIMEZONE },
+              },
               sales: { $sum: "$total" },
               orders: { $sum: 1 },
             },
@@ -148,8 +162,9 @@ router.get(
   })
 );
 
-// ---- My store ----
+// ---- My store(s) ----
 router.get("/store", asyncHandler(async (req, res) => ok(res, await myStore(req))));
+router.get("/stores", asyncHandler(async (req, res) => ok(res, await myStores(req))));
 
 router.post(
   "/store",
@@ -191,8 +206,12 @@ router.post(
 router.patch(
   "/store",
   asyncHandler(async (req, res) => {
-    const store = await requireStore(req);
-    const update = validateStoreFields(req.body || {});
+    // Edit the requested store when given (multi-store managers),
+    // otherwise the primary store. Ownership is always verified.
+    const store = await ownedStore(req, req.body?.storeId);
+    if (!store) throw new ApiError(400, "Create your store first from My Store");
+    const { storeId: _ignoredStoreId, ...fields } = req.body || {};
+    const update = validateStoreFields(fields);
     if (!Object.keys(update).length) throw new ApiError(400, "Nothing to update");
     if (update.name) update.slug = slugify(update.name);
     update.updatedAt = new Date();
@@ -268,10 +287,10 @@ async function assertCategoryExists(category) {
 router.get(
   "/products",
   asyncHandler(async (req, res) => {
-    const store = await myStore(req);
-    if (!store) return ok(res, []);
+    const storeIds = await myStoreIds(req);
+    if (!storeIds.length) return ok(res, []);
     const items = await (await col("products"))
-      .find({ storeId: String(store._id) })
+      .find({ storeId: { $in: storeIds } })
       .sort({ createdAt: -1 })
       .toArray();
     ok(res, items);
@@ -281,8 +300,10 @@ router.get(
 router.post(
   "/products",
   asyncHandler(async (req, res) => {
-    const store = await requireStore(req);
-    const data = validateProduct(req.body || {});
+    const store = await ownedStore(req, req.body?.storeId);
+    if (!store) throw new ApiError(400, "Create your store first from My Store");
+    const { storeId: _ignoredStoreId, ...productFields } = req.body || {};
+    const data = validateProduct(productFields);
     await assertCategoryExists(data.category);
     const product = {
       ...data,
@@ -305,12 +326,13 @@ router.post(
 router.patch(
   "/products/:id",
   asyncHandler(async (req, res) => {
-    const store = await requireStore(req);
+    const storeIds = await myStoreIds(req);
+    if (!storeIds.length) throw new ApiError(400, "Create your store first from My Store");
     const _id = toObjectId(req.params.id);
     if (!_id) throw new ApiError(400, "Invalid product id");
     const data = validateProduct(req.body || {}, true);
     if (data.category !== undefined) await assertCategoryExists(data.category);
-    const existing = await (await col("products")).findOne({ _id, storeId: String(store._id) });
+    const existing = await (await col("products")).findOne({ _id, storeId: { $in: storeIds } });
     if (!existing) throw new ApiError(404, "Product not found in your store");
     const mergedPrice = data.price !== undefined ? data.price : existing.price;
     const mergedDiscount =
@@ -320,7 +342,7 @@ router.patch(
     if (data.name) data.slug = slugify(data.name);
     data.updatedAt = new Date();
     const result = await (await col("products")).findOneAndUpdate(
-      { _id, storeId: String(store._id) },
+      { _id, storeId: { $in: storeIds } },
       { $set: data },
       { returnDocument: "after" }
     );
@@ -331,10 +353,11 @@ router.patch(
 router.delete(
   "/products/:id",
   asyncHandler(async (req, res) => {
-    const store = await requireStore(req);
+    const storeIds = await myStoreIds(req);
+    if (!storeIds.length) throw new ApiError(400, "Create your store first from My Store");
     const _id = toObjectId(req.params.id);
     if (!_id) throw new ApiError(400, "Invalid product id");
-    const result = await (await col("products")).deleteOne({ _id, storeId: String(store._id) });
+    const result = await (await col("products")).deleteOne({ _id, storeId: { $in: storeIds } });
     if (!result.deletedCount) throw new ApiError(404, "Product not found in your store");
     ok(res, { deleted: true });
   })
@@ -344,9 +367,9 @@ router.delete(
 router.get(
   "/orders",
   asyncHandler(async (req, res) => {
-    const store = await myStore(req);
-    if (!store) return ok(res, []);
-    const filter = { storeId: String(store._id) };
+    const storeIds = await myStoreIds(req);
+    if (!storeIds.length) return ok(res, []);
+    const filter = { storeId: { $in: storeIds } };
     if (req.query.status !== undefined) {
       // Never pass a raw query value into Mongo: ?status[$ne]=Cancelled
       // parsed into an operator object and bypassed the filter.
@@ -362,13 +385,14 @@ router.get(
 router.patch(
   "/orders/:id/status",
   asyncHandler(async (req, res) => {
-    const store = await requireStore(req);
+    const storeIds = await myStoreIds(req);
+    if (!storeIds.length) throw new ApiError(400, "Create your store first from My Store");
     const { status } = req.body || {};
     if (!ORDER_STATUSES.includes(status)) throw new ApiError(400, "Invalid order status");
     const _id = toObjectId(req.params.id);
     if (!_id) throw new ApiError(400, "Invalid order id");
     const orders = await col("orders");
-    const order = await orders.findOne({ _id, storeId: String(store._id) });
+    const order = await orders.findOne({ _id, storeId: { $in: storeIds } });
     if (!order) throw new ApiError(404, "Order not found in your store");
     const transitionError = orderTransitionError(order.status, status);
     if (transitionError) throw new ApiError(400, transitionError);
@@ -385,7 +409,7 @@ router.patch(
     // Conditional on the status we validated: a concurrent cancel (or
     // another transition) must not be overwritten/resurrected.
     const updated = await orders.updateOne(
-      { _id, storeId: String(store._id), status: order.status },
+      { _id, storeId: { $in: storeIds }, status: order.status },
       { $set: { status }, $push: { statusHistory: { status, at: new Date() } } }
     );
     if (!updated.modifiedCount)

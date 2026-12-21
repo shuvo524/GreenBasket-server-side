@@ -46,7 +46,12 @@ function fallbackReply(message, products) {
         p.name.toLowerCase().split(" ").some((w) => w.length > 3 && text.includes(w))
     )
     .slice(0, 5);
-  const picks = (matches.length ? matches : products.slice(0, 5))
+  // One cart = one store: never mix stores in a suggested list.
+  const pool = matches.length ? matches : products;
+  const storeName = pool[0]?.storeName;
+  const picks = pool
+    .filter((p) => p.storeName === storeName)
+    .slice(0, 5)
     .map((p) => `• ${p.name} (${p.unit}) — ${effectivePrice(p)} BDT at ${p.storeName}`)
     .join("\n");
   return (
@@ -103,6 +108,8 @@ router.post(
 Help customers with grocery questions, weekly shopping lists, meal-based suggestions, product units/quantities and alternatives when an item is unavailable.
 Recommend products ONLY from this live catalogue when suggesting items to buy, with name, unit, price and store:
 ${catalogueText || "(catalogue temporarily unavailable)"}
+IMPORTANT cart rule: one GreenBasket cart/order can only contain products from ONE store. Any shopping list you suggest must therefore use products from a single store only — pick the one store that covers the list best, name that store, and never mix products from different stores in one list. If an item is only available at another store, say so separately instead of adding it to the list.
+When you give a list with quantities, calculate the total carefully: line total = unit price x quantity for every item, subtotal = sum of the line totals, delivery charge = 60 BDT when the subtotal is under 1000 BDT and free (0 BDT) at 1000 BDT or more, grand total = subtotal + delivery charge. Show the subtotal, delivery charge and grand total, and double-check the arithmetic before answering.
 Keep answers friendly, concise and practical. Reply in plain text only — no markdown, no asterisks, no headings; use simple line breaks and hyphens for lists. If asked something unrelated to groceries/food/shopping, politely steer back.`;
 
     try {

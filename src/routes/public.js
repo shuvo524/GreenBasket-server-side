@@ -15,12 +15,14 @@ const { deactivatedStoreIds } = require("../services/visibility");
 const { rateLimit, byIp } = require("../middleware/rateLimit");
 
 // Categories change rarely: CDN cache + short in-memory cache on warm
-// instances so mobile clients don't wait on Mongo. Product/store responses
-// are never cached — live stock, an order/cancel, or a manager
-// deactivation must be visible in the very next read.
+// instances so mobile clients don't wait on Mongo. The public catalogue
+// (products/stores) gets a very short shared cache so repeat home/shop
+// loads are served from the CDN edge instead of waking Mongo; stock or
+// manager changes still appear within about 30 seconds, and checkout
+// always re-validates stock server-side, so this cannot oversell.
 const memCache = new Map();
-function noStore(_req, res, next) {
-  res.set("Cache-Control", "no-store");
+function catalogueCache(_req, res, next) {
+  res.set("Cache-Control", "public, s-maxage=30, stale-while-revalidate=120");
   next();
 }
 function publicCache(ttlMs = 30000) {
@@ -47,7 +49,7 @@ function publicCache(ttlMs = 30000) {
 // Products of deactivated managers are hidden.
 router.get(
   "/products",
-  noStore,
+  catalogueCache,
   asyncHandler(async (req, res) => {
     const { search, category, store, storeId, minPrice, maxPrice, sort, featured, offers } =
       req.query;
@@ -198,7 +200,7 @@ router.get(
 
 router.get(
   "/products/:id",
-  noStore,
+  catalogueCache,
   asyncHandler(async (req, res) => {
     const products = await col("products");
     const _id = toObjectId(req.params.id);
@@ -227,11 +229,10 @@ router.get(
   })
 );
 
-// Stores are never cached either: a deactivated manager's store must
-// disappear from the public list in the very next read, like products.
+// Stores share the short catalogue cache above.
 router.get(
   "/stores",
-  noStore,
+  catalogueCache,
   asyncHandler(async (_req, res) => {
     const hiddenStores = await deactivatedStoreIds();
     const filter = hiddenStores.length
@@ -244,7 +245,7 @@ router.get(
 
 router.get(
   "/stores/:id",
-  noStore,
+  catalogueCache,
   asyncHandler(async (req, res) => {
     const _id = toObjectId(req.params.id);
     if (!_id) throw new ApiError(400, "Invalid store id");
